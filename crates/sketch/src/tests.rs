@@ -892,6 +892,9 @@ fn text_beside_other_curves_is_drawn_geometry() {
     sk.add_link(LinkKind::Project, LinkSource::Origin, &square(5.0)).unwrap();
     assert_eq!(find_profiles(&sk).len(), 3);
     assert_areas(&sorted_areas(&find_drawn_profiles(&sk)), vec![13.5557, 600.0]);
+    let face_link = sk.links.last_mut().unwrap();
+    face_link.auto_face = true;
+    assert_areas(&sorted_areas(&find_drawn_profiles(&sk)), vec![13.5557, 25.0, 600.0]);
 }
 
 #[test]
