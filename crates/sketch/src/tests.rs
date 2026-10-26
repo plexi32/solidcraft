@@ -358,6 +358,78 @@ fn profile_with_arcs_and_construction_ignored() {
 }
 
 #[test]
+fn profiles_join_point_on_curve_endpoint_near_arc_endpoint() {
+    let mut sk = Sketch::new();
+    let bottom_left = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let bottom_right = sk.add_point(v(20.0, 0.0), None).unwrap();
+    let right_arc_start = sk.add_point(v(20.00004, 5.0 - (25.0_f64 - 0.00004_f64.powi(2)).sqrt()), None).unwrap();
+    let right_center = sk.add_point(v(20.0, 5.0), None).unwrap();
+    let top_right = sk.add_point(v(20.0, 10.0), None).unwrap();
+    let top_left = sk.add_point(v(0.0, 10.0), None).unwrap();
+    let left_center = sk.add_point(v(0.0, 5.0), None).unwrap();
+
+    sk.add_line_pts(bottom_left, bottom_right, None).unwrap();
+    let right_arc = sk
+        .add_arc(v(20.0, 5.0), sk.points[right_arc_start].pos, v(20.0, 10.0), [Some(right_center), Some(right_arc_start), Some(top_right)], None)
+        .unwrap();
+    sk.add_line_pts(top_right, top_left, None).unwrap();
+    sk.add_arc(v(0.0, 5.0), v(0.0, 10.0), v(0.0, 0.0), [Some(left_center), Some(top_left), Some(bottom_left)], None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: bottom_right, c: right_arc }, None).unwrap();
+
+    let profiles = find_profiles(&sk);
+    assert_eq!(profiles.len(), 1, "{profiles:?}");
+    assert_eq!(profiles[0].outer_curves.len(), 4, "{:?}", profiles[0].outer_curves);
+    assert!(profiles[0].region.outer.is_closed(1e-6), "{:?}", profiles[0].region.outer.segs);
+}
+
+#[test]
+fn profiles_join_unconstrained_nearby_line_arc_endpoints() {
+    let mut sk = Sketch::new();
+    let bottom_left = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let bottom_right = sk.add_point(v(20.0, 0.0), None).unwrap();
+    let arc_start = sk.add_point(v(20.00004, 5.0 - (25.0_f64 - 0.00004_f64.powi(2)).sqrt()), None).unwrap();
+    let center = sk.add_point(v(20.0, 5.0), None).unwrap();
+    let top_right = sk.add_point(v(20.0, 10.0), None).unwrap();
+    let top_left = sk.add_point(v(0.0, 10.0), None).unwrap();
+    let left_center = sk.add_point(v(0.0, 5.0), None).unwrap();
+
+    sk.add_line_pts(bottom_left, bottom_right, None).unwrap();
+    sk.add_arc(v(20.0, 5.0), sk.points[arc_start].pos, v(20.0, 10.0), [Some(center), Some(arc_start), Some(top_right)], None).unwrap();
+    sk.add_line_pts(top_right, top_left, None).unwrap();
+    sk.add_arc(v(0.0, 5.0), v(0.0, 10.0), v(0.0, 0.0), [Some(left_center), Some(top_left), Some(bottom_left)], None).unwrap();
+
+    let profiles = find_profiles(&sk);
+    assert_eq!(profiles.len(), 1, "{profiles:?}");
+    assert!(profiles[0].region.outer.is_closed(1e-6), "{:?}", profiles[0].region.outer.segs);
+    assert!((profiles[0].area - (200.0 + PI * 25.0)).abs() < 1e-6, "{}", profiles[0].area);
+}
+
+#[test]
+fn profiles_close_split_arcs_at_a_coincident_endpoint() {
+    let mut sk = Sketch::new();
+    let top_left = sk.add_point(v(0.0, 10.0), None).unwrap();
+    let top_right = sk.add_point(v(10.0, 10.0), None).unwrap();
+    let bottom_right = sk.add_point(v(10.0, 0.0), None).unwrap();
+    let bottom_left = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let center = sk.add_point(v(0.0, 5.0), None).unwrap();
+    let first_mid = sk.add_point(v(-5.0, 5.0), None).unwrap();
+    let angle = std::f64::consts::PI + 1e-5;
+    let second_mid = sk.add_point(v(5.0 * angle.cos(), 5.0 + 5.0 * angle.sin()), None).unwrap();
+
+    sk.add_line_pts(top_right, top_left, None).unwrap();
+    sk.add_arc(v(0.0, 5.0), v(0.0, 10.0), v(-5.0, 5.0), [Some(center), Some(top_left), Some(first_mid)], None).unwrap();
+    sk.add_arc(v(0.0, 5.0), sk.points[second_mid].pos, v(0.0, 0.0), [Some(center), Some(second_mid), Some(bottom_left)], None).unwrap();
+    sk.add_line_pts(bottom_left, bottom_right, None).unwrap();
+    sk.add_line_pts(bottom_right, top_right, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: first_mid, q: second_mid }, None).unwrap();
+
+    let profiles = find_profiles(&sk);
+    assert_eq!(profiles.len(), 1, "{profiles:?}");
+    assert!(profiles[0].region.outer.is_closed(1e-6), "{:?}", profiles[0].region.outer.segs);
+    assert!((profiles[0].area - (100.0 + std::f64::consts::PI * 12.5)).abs() < 1e-6, "{}", profiles[0].area);
+}
+
+#[test]
 fn removal_and_references() {
     let mut sk = Sketch::new();
     let l1 = sk.add_line(v(0.0, 0.0), v(1.0, 0.0), None, None, Some("l1")).unwrap();
