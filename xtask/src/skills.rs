@@ -156,6 +156,7 @@ pub fn router_skills(text: &str) -> BTreeSet<String> {
 
 /// The `name` and `description` of a `---` front matter block.
 pub fn front_matter(text: &str) -> Option<(String, String)> {
+    let text = &text.replace("\r\n", "\n");
     let rest = text.strip_prefix("---\n")?;
     let block = rest.split("\n---").next()?;
     let get =

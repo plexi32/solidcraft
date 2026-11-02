@@ -503,3 +503,47 @@ fn two_sides_with_all_shows_distance_2_and_reverse_swaps_the_sides() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(extent(&h), e);
 }
+
+/// Two Sides with a negative Distance 1: its side turns over, but Distance 2 stays where Direction
+/// puts it, and has its own value box like Distance 1.
+#[test]
+fn two_sides_second_arrow_stays_put_when_the_first_distance_turns_negative() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Disc"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[10,10],"radius":2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Disc","distance":"-5 mm","distance2":"3 mm","name":"Depth"})).unwrap();
+    h.frames(4);
+    open(&mut h);
+    assert!(h.widget("Distance 2").is_some(), "Two Sides shows the second side's distance");
+    let centre = h.at(&json!({"world":[10,10,0]})).unwrap()[1] as f32;
+    let tips = || (crate::scenario::handle_at("arrow").unwrap().y - centre, crate::scenario::handle_at("arrow2").unwrap().y - centre);
+    let (first, second) = tips();
+    assert!(first > 0.0 && second > 0.0, "the first arrow turned below the sketch, the second stayed below it: {first} {second}");
+}
+
+#[test]
+fn face_extrude_edit_reuses_its_face_instead_of_a_sketch_feature() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Base"})).unwrap();
+    h.app.run("solid.extrude", json!({"face":[5,5,10],"distance":5,"operation":"join","name":"Depth"})).unwrap();
+    let feature_count = h.app.session.doc.features.len();
+    let sketch_count = h.app.session.doc.features.iter().filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).count();
+
+    open(&mut h);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0, "timeline.redefine");
+    assert_eq!(commands[0].1["command"], "solid.extrude");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["face"], json!([5.0, 5.0, 10.0]));
+    assert_eq!(params["face_body"], "Base");
+    assert!(params.get("sketch").is_none());
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?} {:?} {:?}", h.app.preview.error, h.app.dialog.as_ref().and_then(|d| d.error.clone()), h.app.session.log);
+    assert_eq!(h.app.session.doc.features.len(), feature_count);
+    assert_eq!(h.app.session.doc.features.iter().filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).count(), sketch_count);
+    let volume = volume(&h, "Base");
+    assert!((volume - 20.0 * 20.0 * 15.0).abs() < 1e-6, "{volume}");
+}
