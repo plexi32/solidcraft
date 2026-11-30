@@ -70,7 +70,9 @@ use solidcore::query::api_queries::point_distance;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
-use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
+use solidcore::topology::brep::p5::{
+    remove_topological_edges_and_vertices, stitch_and_orient, StitchAndOrientOptions,
+};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
@@ -2837,14 +2839,11 @@ fn wedges_differ(a: f64, b: f64) -> bool {
 /// of each in the picks asked.
 pub type WithoutSplits = (Brep, Vec<EdgeId>, Vec<usize>);
 
-/// A copy of `b` without the splits of its faces where picked edges meet, the picks as its
-/// edges (in their order) and the place of each in `picked`: at every vertex two or more picks
-/// share where every other edge lies between two faces on one surface (a seam, or a split a
-/// boolean left on a tube's cylinder or on a cove two blocks share), those edges are taken out
-/// as a boolean's post-process takes such edges out, and the vertex with them where that leaves
-/// it redundant. A vertex three picks share stays a corner of the blend, without the split that
-/// would otherwise run between its rails (tangency-labs/solidcraft#23831: a round of a fold and
-/// the two cove edges at its end, where the cove is split at the fold's height). Only the kernel decides
+/// A copy of `b` without the splits of its faces where two picked edges meet, the picks as its
+/// edges (in their order) and the place of each in `picked`: at every vertex two picks share
+/// where every other edge lies between two faces on one surface (a seam, or a split a boolean
+/// left on a tube's cylinder), those edges are taken out as a boolean's post-process takes such
+/// edges out, and the vertex with them where that leaves it redundant. Only the kernel decides
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
@@ -2853,6 +2852,8 @@ pub type WithoutSplits = (Brep, Vec<EdgeId>, Vec<usize>);
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
 /// differ (#16654). The blend then runs through those vertices as along one edge; SolidCraft's
 /// blend calls use it before their construction as [`blend`] does.
+/// At a vertex three or more picks share (the blend's corner) the splits of one surface beside
+/// its picks come out too, the vertex staying (`splits_out_at_corners`, #23831).
 ///
 /// # Errors
 /// The kernel's, copying the body, reading the picks' vertices and edges, and taking the splits
@@ -2863,7 +2864,117 @@ pub fn without_splits_at_picks(
     picked: &[EdgeId],
     sizes: &[f64],
 ) -> solidcore::Result<Option<WithoutSplits>> {
-    // the vertices two or more picks share, and the other edges there
+    let through = splits_out_at_two_picks(k, b, picked, sizes)?;
+    let (body, picks, kept) = match &through {
+        Some((c, picks, kept)) => (c, picks.as_slice(), kept.clone()),
+        None => (b, picked, (0..picked.len()).collect()),
+    };
+    match splits_out_at_corners(k, body, picks)? {
+        Some((c, picks)) => Ok(Some((c, picks, kept))),
+        None => Ok(through),
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#23831): a copy of `b` without the splits of one
+/// surface at the vertices three or more of `picked` share (the blend's corners), the picks as
+/// the copy's edges. Those are splits between two pieces of a surface each its own part of the
+/// turn, one of them possibly refitted as a B-spline (a cove split between a block and an
+/// upright whose piece a chamfer cut before): the kernel decides which edges they are, with an
+/// analytic face allowed to take in a refitted one
+/// (`solidcore::topology::brep::p5::remove_splits_of_one_surface`). Every vertex stays, so no
+/// pick is joined to another, and every other edge stays: a vertex two picks share is left to
+/// [`without_splits_at_picks`]'s own pass as before (an analytic face taking in a refitted one
+/// there moved a round off the support its definition is certified against,
+/// tangency-labs/solidcraft#23712's part). `None` where no such vertex has an edge beside its
+/// picks, no edge comes out, or a pick is not in the copy.
+///
+/// # Errors
+/// The kernel's, copying the body, reading the picks' vertices and edges, and taking the splits
+/// out.
+fn splits_out_at_corners(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+) -> solidcore::Result<Option<(Brep, Vec<EdgeId>)>> {
+    let mut uses: HashMap<VertexId, usize> = HashMap::new();
+    for &e in picked {
+        let (a, z) = edge::start_end_vertices(b, e)?;
+        for v in [a, z].into_iter().flatten() {
+            *uses.entry(v).or_default() += 1;
+        }
+    }
+    let mut corners = false;
+    for (&v, &n) in &uses {
+        if n > 2
+            && vertex::edges(b, v, None)?
+                .iter()
+                .any(|e| !picked.contains(e))
+        {
+            corners = true;
+            break;
+        }
+    }
+    if !corners {
+        return Ok(None);
+    }
+    // a copy's ids are its own: the picks are mapped through the copy
+    let (mut c, map) = brep_copy_mapped(k, b)?;
+    let Some(picks) = crate::split::copies_of(&map, picked, EntityRef::Edge, |e| match e {
+        EntityRef::Edge(x) => Some(x),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let mut at: HashMap<VertexId, usize> = HashMap::new();
+    for &e in &picks {
+        let (a, z) = edge::start_end_vertices(&c, e)?;
+        for v in [a, z].into_iter().flatten() {
+            *at.entry(v).or_default() += 1;
+        }
+    }
+    let mut beside: HashSet<EdgeId> = HashSet::new();
+    for (&v, &n) in &at {
+        if n > 2 {
+            beside.extend(
+                vertex::edges(&c, v, None)?
+                    .into_iter()
+                    .filter(|e| !picks.contains(e)),
+            );
+        }
+    }
+    let before = c.edge_list().len();
+    let keep_edges: Vec<EdgeId> = c
+        .edge_list()
+        .iter()
+        .copied()
+        .filter(|e| !beside.contains(e))
+        .collect();
+    let keep_vertices: Vec<VertexId> = c.vertex_list().to_vec();
+    solidcore::topology::brep::p5::remove_splits_of_one_surface(
+        k,
+        &mut c,
+        Some(&keep_edges),
+        Some(&keep_vertices),
+    )?;
+    c.refresh_cached_topology();
+    if c.edge_list().len() == before || !picks.iter().all(|e| c.edge_list().contains(e)) {
+        return Ok(None);
+    }
+    Ok(Some((c, picks)))
+}
+
+/// [`without_splits_at_picks`]'s pass at the vertices two picks share (upstream's rule: the
+/// splits a boolean's post-process takes out).
+///
+/// # Errors
+/// As [`without_splits_at_picks`].
+fn splits_out_at_two_picks(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Option<WithoutSplits>> {
+    // the vertices two picks share, and the other edges there
     let mut uses: HashMap<VertexId, usize> = HashMap::new();
     for &e in picked {
         let (a, z) = edge::start_end_vertices(b, e)?;
@@ -2873,7 +2984,7 @@ pub fn without_splits_at_picks(
     }
     let mut shared = false;
     for (&v, &n) in &uses {
-        if n >= 2
+        if n == 2
             && vertex::edges(b, v, None)?
                 .iter()
                 .any(|e| !picked.contains(e))
@@ -2891,7 +3002,7 @@ pub fn without_splits_at_picks(
     let Some((all, picks, at)) = splits_out_at(k, b, picked, None)? else {
         return Ok(None);
     };
-    let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
+    let pairs: HashSet<(usize, usize)> = at.values().copied().collect();
     let mut only_splits = pairs.clone();
     for (&v, pair) in &at {
         if all.vertex_list().contains(&v)
@@ -2930,18 +3041,18 @@ pub fn without_splits_at_picks(
     Ok(Some((c, left, kept)))
 }
 
-/// The vertices two or more picks share, each with the places of its picks, ascending.
-type PickVertices = HashMap<VertexId, Vec<usize>>;
+/// The vertices two picks share, each with the places of its two picks.
+type PickVertices = HashMap<VertexId, (usize, usize)>;
 
 /// [`without_splits_at_picks`]'s removal: a copy of `b` with the splits taken out at the
-/// vertices two or more picks share (those whose picks are in `only`, or all of them), the
-/// picks as the copy's edges, and those vertices with the places of their picks. `None` when
-/// the picks are not all in the copy.
+/// vertices two picks share (those of the pairs in `only`, or all of them), the picks as the
+/// copy's edges, and those vertices with the places of their two picks. `None` when the picks
+/// are not all in the copy.
 fn splits_out_at(
     k: &mut Kernel,
     b: &Brep,
     picked: &[EdgeId],
-    only: Option<&HashSet<Vec<usize>>>,
+    only: Option<&HashSet<(usize, usize)>>,
 ) -> solidcore::Result<Option<(Brep, Vec<EdgeId>, PickVertices)>> {
     // a copy's ids are its own: the picks are mapped through the copy
     let (mut c, map) = brep_copy_mapped(k, b)?;
@@ -2960,11 +3071,11 @@ fn splits_out_at(
     }
     let at: PickVertices = seen
         .into_iter()
-        .filter_map(|(v, mut at)| {
-            at.sort_unstable();
-            (at.len() >= 2).then_some((v, at))
+        .filter_map(|(v, at)| match at.as_slice() {
+            &[i, j] => Some((v, (i.min(j), i.max(j)))),
+            _ => None,
         })
-        .filter(|(_, picks)| only.is_none_or(|only| only.contains(picks)))
+        .filter(|(_, pair)| only.is_none_or(|only| only.contains(pair)))
         .collect();
     let mut free: HashSet<EdgeId> = HashSet::new();
     for &v in at.keys() {
@@ -2986,15 +3097,7 @@ fn splits_out_at(
         .copied()
         .filter(|v| !at.contains_key(v))
         .collect();
-    // the splits at the picks' vertices only: a cove's two pieces, each its own part of the
-    // turn (a block's and an upright's, one of them refitted as a B-spline by a blend before),
-    // cover each other past their own sweeps (#23831)
-    solidcore::topology::brep::p5::remove_splits_of_one_surface(
-        k,
-        &mut c,
-        Some(&keep_edges),
-        Some(&keep_vertices),
-    )?;
+    remove_topological_edges_and_vertices(k, &mut c, Some(&keep_edges), Some(&keep_vertices))?;
     c.refresh_cached_topology();
     Ok(Some((c, picks, at)))
 }
