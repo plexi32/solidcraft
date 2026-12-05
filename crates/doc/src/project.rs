@@ -1789,27 +1789,52 @@ fn movable_end_mut(piece: &mut LinkGeom, end: usize) -> Option<&mut Vec2> {
     }
 }
 
-/// Which piece end (`(piece, end, point, tolerance)` of `candidates`) each vertex moves: the
-/// nearest pairs within the end's tolerance first, each vertex and each end at most once.
-/// Returns `(vertex, piece, end)`.
+/// Which piece end (`(piece, end, point, tolerance)` of `candidates`) each vertex moves: each
+/// vertex and each end at most once, as many vertices as can have an end within its tolerance,
+/// and of those pairings the one with the least total distance. Taking the nearest pair first
+/// could leave a vertex with no end where another pairing gives both one. An edge has at most
+/// two vertices, so every pairing is tried. Returns `(vertex, piece, end)`.
 fn vertex_end_pairs(vertices: &[Vec2], candidates: &[(usize, usize, Vec2, f64)]) -> Vec<(usize, usize, usize)> {
-    let mut pairs: Vec<(f64, usize, usize, usize)> = Vec::new();
-    for &(k, end, p, tol) in candidates {
-        for (vi, v) in vertices.iter().enumerate() {
-            let d = p.dist(*v);
-            if d <= tol {
-                pairs.push((d, vi, k, end));
-            }
+    let mut best: (usize, f64, Vec<(usize, usize, usize)>) = (0, 0.0, Vec::new());
+    let mut taken = vec![false; candidates.len()];
+    let mut chosen = Vec::new();
+    pair_from(vertices, candidates, 0, &mut taken, &mut chosen, 0.0, &mut best);
+    best.2
+}
+
+/// Tries every end (or none) for vertex `vi` and the vertices after it, keeping in `best` the
+/// pairing with the most pairs and then the least total distance.
+fn pair_from(
+    vertices: &[Vec2],
+    candidates: &[(usize, usize, Vec2, f64)],
+    vi: usize,
+    taken: &mut [bool],
+    chosen: &mut Vec<(usize, usize, usize)>,
+    total: f64,
+    best: &mut (usize, f64, Vec<(usize, usize, usize)>),
+) {
+    let Some(v) = vertices.get(vi) else {
+        if chosen.len() > best.0 || (chosen.len() == best.0 && total < best.1) {
+            *best = (chosen.len(), total, chosen.clone());
+        }
+        return;
+    };
+    pair_from(vertices, candidates, vi + 1, taken, chosen, total, best);
+    for (ci, &(k, end, p, tol)) in candidates.iter().enumerate() {
+        let d = p.dist(*v);
+        if d > tol || taken.get(ci).copied().unwrap_or(true) {
+            continue;
+        }
+        if let Some(t) = taken.get_mut(ci) {
+            *t = true;
+        }
+        chosen.push((vi, k, end));
+        pair_from(vertices, candidates, vi + 1, taken, chosen, total + d, best);
+        chosen.pop();
+        if let Some(t) = taken.get_mut(ci) {
+            *t = false;
         }
     }
-    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut out: Vec<(usize, usize, usize)> = Vec::new();
-    for (_, vi, k, end) in pairs {
-        if !out.iter().any(|&(v, pk, pe)| v == vi || (pk, pe) == (k, end)) {
-            out.push((vi, k, end));
-        }
-    }
-    out
 }
 
 /// With each piece, the edge (of `edges`) it comes from.
@@ -5501,6 +5526,18 @@ mod exact_loop_tests {
         for v in vertices {
             assert!(a.dist(v) < 1e-15 || b.dist(v) < 1e-15, "{a:?} {b:?} miss {v:?}");
         }
+    }
+
+    /// Vertices at 0 and 6e-3 mm, ends at -6e-3 and 2e-3 mm, tolerance 1e-2 mm: the nearest pair
+    /// (0 with 2e-3) leaves the vertex at 6e-3 with no end in reach, while -6e-3 to 0 and 2e-3 to
+    /// 6e-3 gives both vertices an end. Both get one.
+    #[test]
+    fn every_vertex_takes_an_end_when_a_pairing_allows_it() {
+        let vertices = [Vec2::new(0., 0.), Vec2::new(6e-3, 0.)];
+        let candidates = [(0, 0, Vec2::new(-6e-3, 0.), 1e-2), (0, 1, Vec2::new(2e-3, 0.), 1e-2)];
+        let mut pairs = vertex_end_pairs(&vertices, &candidates);
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(0, 0, 0), (1, 0, 1)]);
     }
 
     /// A STEP edge's curve need only pass within the edge's tolerance of its vertices. A box's
