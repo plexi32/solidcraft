@@ -4245,7 +4245,7 @@ mod tests {
         assert_eq!(healed.face_count() + 1, input.face_count());
         assert!(!super::has_slit(&crate::native::brep_record(&healed).unwrap()));
         assert_eq!(healed.unmeshed_display_faces(), 0);
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
         // Within the big round's surface, outside where the torus cut: material now.
         assert!(healed.contains(added));
@@ -4256,14 +4256,14 @@ mod tests {
         // boundary, opened it), the chamfer's round stretched down to the floor.
         let bottom_round = healed.nearest_face(Vec3::new(20.0, 0.44, 0.44)).unwrap().1;
         let again = delete_faces(&healed, &[bottom_round]).unwrap();
-        assert!(crate::validation::failing_check(&again).unwrap().is_none());
+        assert!(crate::validation::failing_check(&again).unwrap().passed());
         assert_eq!(again.unmeshed_display_faces(), 0);
         assert!(again.volume_at(1e-8).unwrap() > healed.volume_at(1e-8).unwrap());
         // Then the side's round, all the way up: the chamfer's round, extended round its own
         // cylinder past its face, met the big round a second time and the heal was refused.
         let side_round = again.nearest_face(Vec3::new(0.44, 0.44, 18.0)).unwrap().1;
         let last = delete_faces(&again, &[side_round]).unwrap();
-        assert!(crate::validation::failing_check(&last).unwrap().is_none());
+        assert!(crate::validation::failing_check(&last).unwrap().passed());
         assert_eq!(last.unmeshed_display_faces(), 0);
         assert!(last.contains(Vec3::new(0.05, 0.05, 18.0)), "the side's corner is sharp");
     }
@@ -4318,7 +4318,7 @@ mod tests {
         let healed = delete_faces(&input, &[round]).unwrap();
         // The round goes and the cap comes in.
         assert_eq!(healed.face_count(), input.face_count());
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         assert_eq!(healed.unmeshed_display_faces(), 0);
         assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
         // The chamfer's edge is sharp; the torus, capped, still rounds the corner above it.
@@ -4329,11 +4329,11 @@ mod tests {
         // whose new corners are the far ends of its caps' edges: the caps go with it.
         let upright = healed.nearest_face(Vec3::new(0.44, 0.44, 17.0)).unwrap().1;
         let capped = delete_faces(&healed, &[upright]).unwrap();
-        assert!(crate::validation::failing_check(&capped).unwrap().is_none());
+        assert!(crate::validation::failing_check(&capped).unwrap().passed());
         assert!(!capped.contains(torus_air));
         let torus = capped.nearest_face(torus_air).unwrap().1;
         let sharp = delete_faces(&capped, &[torus]).unwrap();
-        assert!(crate::validation::failing_check(&sharp).unwrap().is_none(), "{:?}", crate::validation::failing_check(&sharp));
+        assert!(crate::validation::failing_check(&sharp).unwrap().passed(), "{:?}", crate::validation::failing_check(&sharp));
         assert!(sharp.face_count() < capped.face_count());
         assert!(sharp.volume_at(1e-8).unwrap() > capped.volume_at(1e-8).unwrap());
         assert!(sharp.contains(torus_air));
@@ -4356,7 +4356,7 @@ mod tests {
         let healed = delete_faces(&input, &strip).unwrap();
         assert_eq!(healed.face_count() + 1, input.face_count());
         assert_eq!(healed.unmeshed_faces(), 0);
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
         // The strip's wedge fills, outside both cones; the countersink stays open within them.
         assert!(healed.contains(Vec3::new(30.0, 23.9, 4.95)));
@@ -4386,7 +4386,7 @@ mod tests {
         let healed = delete_faces(&input, &strip).unwrap();
         assert_eq!(healed.face_count() + 1, input.face_count());
         assert_eq!(healed.unmeshed_faces(), 0);
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         // The wedge gained: under the top, between the wall's plane (y 24) and the strip's, outside
         // both cones. At cone radius R (height R - 1) its section is
         // 10 (R - 4) - (π R² / 2 - 4 √(R² - 16) - R² asin(4 / R)), integrated over R from 4 to 6.
