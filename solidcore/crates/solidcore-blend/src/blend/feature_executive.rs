@@ -370,6 +370,21 @@ impl RoundSection {
     }
 }
 
+/// Not upstream: shorter distances to extend a feature's neighbours by where the automatic one
+/// leaves its patch open (a long round's loop extends a curved neighbour round past where it
+/// meets the others): a quarter, a sixteenth and a sixty-fourth of the diagonal of `b`'s exact
+/// box, longest first.
+///
+/// # Errors
+/// The box's error.
+pub fn shorter_ext_dists(k: &Kernel, b: &Brep) -> Result<[f64; 3]> {
+    let size = crate::query::brep::calculate_tight_bounding_box(k, b)?
+        .size()
+        .length()
+        .max(1e-9);
+    Ok([size / 4.0, size / 16.0, size / 64.0])
+}
+
 /// Not upstream: the tolerance an edge's points are tested on a round's section with, ten times
 /// the larger of the body's and the edge's.
 #[must_use]

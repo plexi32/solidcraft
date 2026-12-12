@@ -57,7 +57,7 @@ use crate::body::{finish, finish_proved, Body, Expect};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
-use crate::session::{run_on, run_taking, with_body};
+use crate::session::{read_body, run_on, run_taking, with_body};
 use crate::split::{copies_of, curve_ref, MAX_FACES};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
 use crate::{Error, Result};
@@ -782,6 +782,53 @@ pub fn remove_extending_neighbours_capping_round_ends(
         return Ok(None);
     }
     remove_extended_feature_capped(body, order, faces, false, distance, &caps)
+}
+
+/// [`remove_extending_neighbours`], and where solidcore's own distance leaves the patch open
+/// (a long round's loop extends a curved neighbour round past where it meets the others),
+/// [`remove_extending_neighbours_by`] a quarter, a sixteenth and a sixty-fourth of the body's
+/// size (the diagonal of its exact box). Where none closes it, the same again with
+/// [`remove_extending_neighbours_capping_round_ends`]: a neighbour that runs a picked round on
+/// past its end (the next round of a tangent chain, whose extension only touches the others)
+/// is capped across that end, so the round's sharp edge stops there in a flat face; a capped
+/// try that fails is followed by a shorter one, one that does not close ends the search. `None`
+/// where no try closes the loop; a try that fails is passed over like one that does not close.
+///
+/// # Errors
+/// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
+pub fn remove_extending_neighbours_retrying(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+) -> Result<Option<(Body, History)>> {
+    let passed_over = |e: Error| match e {
+        Error::Cancelled => Err(e),
+        _ if crate::cancel::is_cancelled() => Err(Error::Cancelled),
+        _ => Ok(None),
+    };
+    if let Some(removed) = remove_extending_neighbours(body, order, faces).or_else(passed_over)? {
+        return Ok(Some(removed));
+    }
+    let shorter = read_body("remove_extending_neighbours_retrying", body, |k, b| {
+        solidcore::blend::feature_executive::shorter_ext_dists(k, b)
+    })?;
+    for d in shorter {
+        if let Some(removed) =
+            remove_extending_neighbours_by(body, order, faces, d).or_else(passed_over)?
+        {
+            return Ok(Some(removed));
+        }
+    }
+    for d in [None].into_iter().chain(shorter.map(Some)) {
+        match remove_extending_neighbours_capping_round_ends(body, order, faces, d) {
+            Ok(Some(removed)) => return Ok(Some(removed)),
+            // no round end to cap, or capped it does not close: a shorter distance changes
+            // neither
+            Ok(None) => return Ok(None),
+            Err(e) => passed_over(e).map(drop)?,
+        }
+    }
+    Ok(None)
 }
 
 fn remove_extended_feature(

@@ -49,33 +49,24 @@ fn fail(m: impl Into<String>) -> KernelError {
 enum Closing {
     /// One boundary loop ([`solidcore_ops::trim::remove_extending_neighbours`]).
     OneLoop,
-    /// One boundary loop, a neighbour that runs a selected round on past its end capped across
-    /// that end instead ([`solidcore_ops::trim::remove_extending_neighbours_capping_round_ends`]).
-    CappingRoundEnds,
+    /// One boundary loop, at shorter distances and with round ends capped where solidcore's own
+    /// one leaves it open ([`solidcore_ops::trim::remove_extending_neighbours_retrying`]).
+    Retrying,
     /// Two loops whose extensions cross ([`solidcore_ops::trim::remove_feature_with_crossing_patches`]).
     CrossingPair,
 }
 
 /// Extend the supports of a recognized feature. Carry the original face and edge names into the repaired body.
-/// `distance`: how far a one-loop selection's neighbours extend (`None`: solidcore's automatic
-/// twice the loop's size).
-fn heal_from_extensions(
-    body: &Body,
-    selected: &BTreeSet<usize>,
-    neighbours: &BTreeSet<usize>,
-    closing: Closing,
-    distance: Option<f64>,
-) -> Result<Option<Body>> {
+fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeSet<usize>, closing: Closing) -> Result<Option<Body>> {
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (operand, order) = &*form;
     let picks: Vec<_> = selected.iter().copied().collect();
     drop(solidcore_ops::session::take_failure_detail());
     let heal = || -> solidcore_ops::Result<_> {
-        let removed = match (closing, distance) {
-            (Closing::OneLoop, Some(d)) => solidcore_ops::trim::remove_extending_neighbours_by(operand, order, &picks, d)?,
-            (Closing::OneLoop, None) => solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?,
-            (Closing::CappingRoundEnds, d) => solidcore_ops::trim::remove_extending_neighbours_capping_round_ends(operand, order, &picks, d)?,
-            (Closing::CrossingPair, _) => solidcore_ops::trim::remove_feature_with_crossing_patches(operand, order, &picks)?,
+        let removed = match closing {
+            Closing::OneLoop => solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?,
+            Closing::Retrying => solidcore_ops::trim::remove_extending_neighbours_retrying(operand, order, &picks)?,
+            Closing::CrossingPair => solidcore_ops::trim::remove_feature_with_crossing_patches(operand, order, &picks)?,
         };
         let Some((healed, history)) = removed else {
             return Ok(None);
@@ -839,10 +830,10 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
         return match delete_rounds(body, &del, refused) {
             Err(e) if stopped() => Err(e),
-            Err(e) => {
-                let healed = guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(e)?;
-                without_slits(body, healed)
-            }
+            Err(e) => match guard("delete face", || heal_extending_curved(body, &rec, &del))? {
+                Some(healed) => without_slits(body, healed)?.ok_or(e),
+                None => Err(e),
+            },
             outcome => outcome,
         };
     }
@@ -1081,30 +1072,16 @@ fn delete_rounds(body: &Body, del: &BTreeSet<usize>, refused: KernelError) -> Re
 fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
     let neighbours: BTreeSet<usize> =
         rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
-    // Solidcore's own distance first; where that leaves the patch open (a long round's loop
-    // extends a curved neighbour round past where it meets the others), shorter ones. Where
-    // none closes it, the same again with a neighbour that runs a picked round on past its end
-    // (the next round of a tangent chain, whose extension only touches the others) capped
-    // across that end: the round's sharp edge stops there in a flat face, as if that stretch
-    // of the chain had never been rounded.
-    let size = body.size().max(1e-9);
-    let mut healed = None;
-    'closings: for closing in [Closing::OneLoop, Closing::CappingRoundEnds] {
-        for distance in [None, Some(size / 4.0), Some(size / 16.0), Some(size / 64.0)] {
-            match heal_from_extensions(body, del, &neighbours, closing, distance) {
-                Ok(Some(h)) => {
-                    healed = Some(h);
-                    break 'closings;
-                }
-                // no round end to cap: nothing a shorter distance would change
-                Ok(None) if closing == Closing::CappingRoundEnds => break,
-                Ok(None) => {}
-                Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-                Err(e) => log::debug!("delete_faces: extending the curved neighbours by {distance:?} failed: {e}"),
-            }
+    // solidcore tries shorter distances and caps a round that runs on past its end itself
+    let healed = match heal_from_extensions(body, del, &neighbours, Closing::Retrying) {
+        Ok(Some(healed)) => healed,
+        Ok(None) => return Ok(None),
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(e) => {
+            log::debug!("delete_faces: extending the curved neighbours failed: {e}");
+            return Ok(None);
         }
-    }
-    let Some(healed) = healed else { return Ok(None) };
+    };
     let Some(history) = healed.history() else { return Ok(None) };
     let kept: BTreeSet<usize> = history
         .faces
@@ -1142,18 +1119,33 @@ fn slit_end_dangles(rec: &Brep, e: u32) -> bool {
 /// SolidCore's extension heal can leave a stretched face with a slit along part of the old
 /// boundary it grew across: an edge both of whose sides are that face, ending inside it. It
 /// draws as nothing, but the next edit of the face reads it as a boundary and opens the body
-/// there. Merging the faces again (as after a join) takes it out; the merged body stands only
-/// where no slit is left, with its history through both steps over `[input]`.
-fn without_slits(input: &Body, healed: Body) -> Result<Body> {
+/// there. Merging the faces again (as after a join, keeping the lines `input`'s faces were
+/// split along on purpose) takes it out; the merged body stands, with its history through both
+/// steps over `[input]`. `None` where the merge fails or leaves a slit: a body the next delete
+/// beside it would open is no result. A stop is passed on.
+fn without_slits(input: &Body, healed: Body) -> Result<Option<Body>> {
     if !has_slit(&crate::native::brep_record(&healed)?) {
-        return Ok(healed);
+        return Ok(Some(healed));
     }
-    let Ok(merged) = crate::heal::heal(&healed, healed.split_keep()) else { return Ok(healed) };
+    slit_merged(input, &healed, crate::heal::heal(&healed, input.split_keep()))
+}
+
+/// [`without_slits`] once `healed`'s faces are merged (`merged`): the merged body where no slit
+/// is left, `None` where the merge failed or left one, a stop passed on.
+fn slit_merged(input: &Body, healed: &Body, merged: Result<Body>) -> Result<Option<Body>> {
+    let merged = match merged {
+        Ok(merged) => merged,
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(e) => {
+            log::debug!("delete_faces: merging the faces to close a slit failed: {e}");
+            return Ok(None);
+        }
+    };
     if has_slit(&crate::native::brep_record(&merged)?) {
-        return Ok(healed);
+        return Ok(None);
     }
     let history = crate::boolean_record::through(&merged, 0, healed.history());
-    Ok(merged.with_checked_history(history, &crate::record::counts(&[input])))
+    Ok(Some(merged.with_checked_history(history, &crate::record::counts(&[input]))))
 }
 
 /// Main's feature heals, tried in its order before the planes: a ring groove between two
@@ -1179,12 +1171,12 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     };
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
-        if let Some(healed) = heal_from_extensions(body, &removed, &supports, Closing::OneLoop, None)? {
+        if let Some(healed) = heal_from_extensions(body, &removed, &supports, Closing::OneLoop)? {
             return Ok(Some(healed));
         }
     }
     if neighbours.len() == 2 && neighbours.iter().any(|f| matches!(surf_of(rec, *f), Some(Surf::Sphere { .. }))) && neighbours.iter().any(plane) {
-        return heal_from_extensions(body, del, neighbours, Closing::CrossingPair, None);
+        return heal_from_extensions(body, del, neighbours, Closing::CrossingPair);
     }
     Ok(None)
 }
@@ -4054,6 +4046,33 @@ mod tests {
         assert!(crate::validation::failing_check(&last).unwrap().is_none());
         assert_eq!(last.unmeshed_display_faces(), 0);
         assert!(last.contains(Vec3::new(0.05, 0.05, 18.0)), "the side's corner is sharp");
+    }
+
+    /// The extension heal of the tangent chain's middle round leaves a slit in a stretched round.
+    /// Where merging the faces does not take it out (the merge fails, or leaves it), the slit
+    /// body is no result, so the blend's refusal stands; a stop during the merge is passed on.
+    #[test]
+    fn a_slit_the_merge_cannot_close_is_no_result() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap();
+        let chamfered = chamfer(&block, &[Vec3::new(0.0, 10.0, 0.0)], 10.0).unwrap();
+        let rounded = fillet(&chamfered, &[Vec3::new(0.0, 10.0, 10.0)], 10.0).unwrap();
+        let mut chain = crate::tangent_chain(&rounded, &[Vec3::new(0.0, 0.0, 17.0)]).unwrap();
+        chain.push(Vec3::new(20.0, 0.0, 0.0));
+        let input = fillet(&rounded, &chain, 1.5).unwrap();
+        let torus = input.nearest_face(Vec3::new(1.168, 0.44, 10.48)).unwrap().1;
+        let rec = crate::native::brep_record(&input).unwrap();
+        let slit = super::heal_extending_curved(&input, &rec, &std::collections::BTreeSet::from([torus])).unwrap().unwrap();
+        assert!(super::has_slit(&crate::native::brep_record(&slit).unwrap()), "the heal leaves a slit");
+
+        let failed = || Err(crate::KernelError::Failed("merge".into()));
+        assert!(super::slit_merged(&input, &slit, failed()).unwrap().is_none());
+        assert!(super::slit_merged(&input, &slit, Ok(slit.clone())).unwrap().is_none());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        assert!(stop.within(|| super::slit_merged(&input, &slit, failed())).is_err());
+        // The merge itself closes it.
+        let merged = super::without_slits(&input, slit).unwrap().unwrap();
+        assert!(!super::has_slit(&crate::native::brep_record(&merged).unwrap()));
     }
 
     /// The same chain, deleting the chamfer's round instead: at its top it runs smoothly on
