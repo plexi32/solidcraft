@@ -223,7 +223,7 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
         Err(e) if stopped() => return Err(e),
         Err(_) => return Ok(None),
     };
-    if !matches!(crate::validation::failing_check(&rounded), Ok(None)) {
+    if !matches!(crate::validation::failing_check(&rounded), Ok(crate::validation::Checked::Passed)) {
         return Ok(None);
     }
     let Some(h3) = rounded.history().cloned() else { return Ok(None) };
@@ -344,7 +344,7 @@ fn past_later_neighbour(
                 more.push(h);
                 done = joined;
             }
-            if matches!(crate::validation::failing_check(&done), Ok(None)) {
+            if matches!(crate::validation::failing_check(&done), Ok(crate::validation::Checked::Passed)) {
                 return Ok(Some((done, more)));
             }
         }
@@ -432,7 +432,7 @@ fn undo_near(body: &Body, made: &BTreeSet<usize>, margin: f64, earlier: &Body, a
         steps.push(h);
         undone = joined;
     }
-    if redo.is_empty() || !matches!(crate::validation::failing_check(&undone), Ok(None)) {
+    if redo.is_empty() || !matches!(crate::validation::failing_check(&undone), Ok(crate::validation::Checked::Passed)) {
         return Ok(None);
     }
     let refs: Vec<&History> = steps.iter().collect();

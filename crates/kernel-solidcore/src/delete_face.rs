@@ -4402,7 +4402,7 @@ mod tests {
         assert!(!input.contains(corner), "the round is there before");
 
         let healed = delete_faces(&input, &[round]).unwrap();
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         assert_eq!(healed.unmeshed_display_faces(), 0);
         assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
         assert!(healed.contains(corner), "the upright edge is sharp");
@@ -4443,7 +4443,7 @@ mod tests {
         assert!(input.contains(corner), "the round fills the corner before");
 
         let healed = delete_faces(&input, &[round]).unwrap();
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         assert_eq!(healed.unmeshed_display_faces(), 0);
         assert!(healed.volume_at(1e-8).unwrap() < input.volume_at(1e-8).unwrap());
         assert!(!healed.contains(corner), "the upright corner is sharp");
@@ -4470,7 +4470,7 @@ mod tests {
         let input = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
         let round = input.nearest_face(Vec3::new(0.879, 0.879, 15.0)).unwrap().1;
         let healed = delete_faces(&input, &[round]).unwrap();
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
         assert_eq!(healed.face_count(), bottom.face_count());
         let (got, want) = (healed.volume_at(1e-8).unwrap(), bottom.volume_at(1e-8).unwrap());
         assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
@@ -4807,7 +4807,7 @@ mod tests {
             .map(|f| (!matches!(made.faces[f].origins.first(), Some(crate::history::FaceOrigin::Face { .. }))).then(|| r2.clone()))
             .collect();
         let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
 
         let ends = [Vec3::new(-27.5, -16.5, 0.0), Vec3::new(-31.667, -16.5, 0.6538)];
         let expected = fillet(&r8, &ends, 0.37).unwrap();
@@ -4856,7 +4856,7 @@ mod tests {
             before.iter().map(|b| b.as_ref().filter(|b| b.face_count() == windowed.face_count()).cloned()).collect();
         assert!(crate::knowing_earlier_bodies(round_only, || delete_faces(&input, &[upright])).is_err());
         let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
-        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
 
         let sharp = boolean(&r8, &window, BoolOp::Cut).unwrap().unwrap();
         let ends = [Vec3::new(-27.5, -16.5, 0.0), Vec3::new(-31.667, -16.5, 0.6538)];
