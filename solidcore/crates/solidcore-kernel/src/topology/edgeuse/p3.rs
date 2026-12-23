@@ -195,8 +195,8 @@ const REFIT_SHARE: f64 = 1e-3;
 /// adds less than 1% to the raise keeps its first fit.
 const REFIT_GAIN: f64 = 0.99;
 
-/// Not upstream: the edge tolerance above which a trim that would raise its edge is fitted
-/// again outside a cover test ([`refit_raising_trim`]), ten times the zone tolerance
+/// Not upstream: the edge tolerance above which a trim that would raise its edge again is
+/// fitted again outside a cover test ([`refit_raising_trim`]), ten times the zone tolerance
 /// ([`crate::geom::tol::ZONE_TOL_3D`]): an imported part's loose edges, not the kernel's own.
 const LOOSE_EDGE: f64 = 1e-4;
 
@@ -2188,6 +2188,12 @@ pub fn get_or_create_uv_trim_curve(
     } else {
         trim_raise_distance(k, b, eu, &created.curve, created.max_dist_to_surf)?
     };
+    // (not upstream: an edge this trim raises is noted, [`Brep::trim_raised`])
+    let raised = edge(b, eu)?;
+    let before = match raised {
+        Some(e) => Some(b.edge(e)?.tolerance),
+        None => None,
+    };
     set_uv_trim_curve(
         b,
         eu,
@@ -2196,6 +2202,11 @@ pub fn get_or_create_uv_trim_curve(
         true, // TRUE = delete existing UVTrimCurve
         target_fail.as_mut(),
     )?;
+    if let (Some(e), Some(before)) = (raised, before) {
+        if b.edge(e)?.tolerance > before {
+            b.mark_trim_raised(e);
+        }
+    }
     Ok(out)
 }
 
@@ -2210,7 +2221,8 @@ pub fn get_or_create_uv_trim_curve(
 /// instead of 5.0e-5.
 ///
 /// It runs while a boolean's cleanup tests two faces for a cover that grows no tolerance
-/// (`Caches::refit_raising_trims`), and on an edge whose tolerance is above [`LOOSE_EDGE`].
+/// (`Caches::refit_raising_trims`), and on an edge whose tolerance is above [`LOOSE_EDGE`]
+/// that an earlier trim has already raised ([`Brep::trim_raised`]).
 /// Fitted at the edge's own tolerance, a trim lies up to that tolerance from the edge, and
 /// `SetUVTrimCurve` raises the edge to twice its distance: each further trim of a loose edge,
 /// fitted at the raised tolerance, raised it again. In a union over a 5.6e-3 wide rounding of
@@ -2218,7 +2230,9 @@ pub fn get_or_create_uv_trim_curve(
 /// the rounding's two long edges then within tolerance of each other, and the check refused
 /// the result (`SmFace` test 34). Refit tighter, the edge is raised once, to cover what the
 /// curve needs. An edge at about the zone tolerance keeps its first fit, as before: refit
-/// there too, a fillet corner on a sphere's rim and a round's end cap failed to build.
+/// there too, a fillet corner on a sphere's rim and a round's end cap failed to build. So does
+/// an edge no trim has raised yet, however loose: its first trim raises it as it always has,
+/// and only the rebuilds after that are refit.
 ///
 /// A validate-only pass raises nothing (`Kernel::with_held_trim_raise`, `bValidateOnly`), so
 /// it fits once. The refit leaves the edge and its vertices at the tolerances they had (a drop
@@ -2243,7 +2257,7 @@ fn refit_raising_trim(
     let Some(e) = edge(b, eu)? else {
         return Ok(created);
     };
-    if !k.caches.refit_raising_trims.get() && b.edge(e)?.tolerance <= LOOSE_EDGE {
+    if !k.caches.refit_raising_trims.get() && (b.edge(e)?.tolerance <= LOOSE_EDGE || !b.trim_raised(e)) {
         return Ok(created);
     }
     if b.edge(e)?.tolerance >= 2.0 * created.max_dist_to_surf {

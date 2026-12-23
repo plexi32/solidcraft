@@ -752,7 +752,7 @@ pub fn copy_brep(
     // that record to the copy: the copy's entities come from the source-to-copy map, a
     // local one when the caller gives none
     let mut own_reverse = CopyBrepMap::new();
-    let carry = !src.trim_cover_raises().is_empty();
+    let carry = !src.trim_cover_raises().is_empty() || !src.trim_raised_edges().is_empty();
     let mut reverse_map = match reverse_map {
         Some(m) => Some(m),
         None if carry => Some(&mut own_reverse),
@@ -809,6 +809,13 @@ pub fn copy_brep(
     if carry {
         if let Some(map) = reverse_map.as_deref() {
             copy_trim_cover_raises(src, &mut b, map)?;
+            // (an edge the copy does not hold, one taken out since a trim raised it, has no
+            // entry in the map and carries nothing)
+            for &e in src.trim_raised_edges() {
+                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
+                    b.mark_trim_raised(c);
+                }
+            }
         }
     }
     Ok(b)

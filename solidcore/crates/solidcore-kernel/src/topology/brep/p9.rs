@@ -1499,6 +1499,10 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         }
         let tolerance = b.edge(edge_id)?.tolerance;
         ignore_status(edge::set_tolerance(b, new_edge, tolerance, true, true))?;
+        // (not upstream) the new piece's tolerance is the raised one it was split from
+        if b.trim_raised(edge_id) {
+            b.mark_trim_raised(new_edge);
+        }
         ignore_status(vertex::set_tolerance(b, new_vertex, tolerance, true, true))?;
         insert_brep_entity(b, EntityRef::Edge(new_edge))?;
         insert_brep_entity(b, EntityRef::Vertex(new_vertex))?;

@@ -759,6 +759,9 @@ pub struct Brep {
     /// (not upstream) The tolerances a read's kept-trim cover raised
     /// ([`Brep::trim_cover_raises`]). A clone copies them.
     trim_cover_raises: Stamped<TrimCoverRaises>,
+    /// (not upstream) The edges a UV trim has raised the tolerance of
+    /// ([`Brep::trim_raised`]). A clone copies them.
+    trim_raised_edges: Stamped<std::collections::BTreeSet<EdgeId>>,
 }
 
 /// (not upstream) The edge and vertex tolerances a read's kept-trim cover
@@ -847,6 +850,7 @@ impl Brep {
             geometry_owner_keys: Stamped::new((*self.geometry_owner_keys).clone(), &origin),
             attributes: Stamped::new((*self.attributes).clone(), &origin),
             trim_cover_raises: Stamped::new((*self.trim_cover_raises).clone(), &origin),
+            trim_raised_edges: Stamped::new((*self.trim_raised_edges).clone(), &origin),
         }
     }
 }
@@ -854,7 +858,7 @@ impl Brep {
 /// The write stamps of every field of a [`Brep`] ([`Brep::write_stamps`]): equal for
 /// two readings exactly when no field was mutably accessed or replaced between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteStamps([Stamp; 32]);
+pub struct WriteStamps([Stamp; 33]);
 
 impl Brep {
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
@@ -896,6 +900,7 @@ impl Brep {
             geometry_owner_keys,
             attributes,
             trim_cover_raises,
+            trim_raised_edges,
         } = self;
         WriteStamps([
             shells.stamp(),
@@ -930,6 +935,7 @@ impl Brep {
             geometry_owner_keys.stamp(),
             attributes.stamp(),
             trim_cover_raises.stamp(),
+            trim_raised_edges.stamp(),
         ])
     }
 }
@@ -970,6 +976,7 @@ impl Default for Brep {
             geometry_owner_keys: Stamped::new(std::collections::BTreeMap::new(), &origin),
             attributes: Stamped::new(AttributeStore::default(), &origin),
             trim_cover_raises: Stamped::new(TrimCoverRaises::default(), &origin),
+            trim_raised_edges: Stamped::new(std::collections::BTreeSet::new(), &origin),
         }
     }
 }
@@ -1933,6 +1940,25 @@ impl Brep {
     /// Sets [`Brep::trim_cover_raises`].
     pub fn set_trim_cover_raises(&mut self, raises: TrimCoverRaises) {
         *self.trim_cover_raises = raises;
+    }
+
+    /// (not upstream) Whether a UV trim of edge `e` has raised its tolerance
+    /// (`topology::edgeuse::p3::get_or_create_uv_trim_curve`), on this B-rep or on the edge
+    /// it was split or copied from. A loose edge a trim has raised has its later trims fitted
+    /// again, tighter (`topology::edgeuse::p3::refit_raising_trim`), so each rebuild does not
+    /// raise it again; an edge no trim has raised keeps its first fit.
+    pub fn trim_raised(&self, e: EdgeId) -> bool {
+        self.trim_raised_edges.contains(&e)
+    }
+
+    /// (not upstream) Notes that a UV trim raised edge `e`'s tolerance ([`Brep::trim_raised`]).
+    pub fn mark_trim_raised(&mut self, e: EdgeId) {
+        self.trim_raised_edges.insert(e);
+    }
+
+    /// (not upstream) The edges a UV trim has raised ([`Brep::trim_raised`]).
+    pub fn trim_raised_edges(&self) -> &std::collections::BTreeSet<EdgeId> {
+        &self.trim_raised_edges
     }
 
     /// Replaces the attribute store (keyed by [`loopuse::notify_ref`]).
