@@ -502,16 +502,26 @@ fn dirty(app: &SolveApp, i: usize) -> bool {
 /// Tab names (with an unsaved-changes flag), in order.
 pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
     if app.docs.slots.is_empty() {
-        return vec![(app.session.doc.name.clone(), app.session.is_dirty())];
+        return vec![(tab_name(&app.session), app.session.is_dirty())];
     }
     app.docs
         .slots
         .iter()
-        .map(|s| match s {
-            Some(d) => (d.session.doc.name.clone(), d.session.is_dirty()),
-            None => (app.session.doc.name.clone(), app.session.is_dirty()),
+        .map(|slot| {
+            let session = slot.as_ref().map_or(&app.session, |d| &d.session);
+            (tab_name(session), session.is_dirty())
         })
         .collect()
+}
+
+fn tab_name(session: &Session) -> String {
+    session
+        .path
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).file_stem())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| session.doc.name.clone())
 }
 
 /// Where each tab's design is saved, in `tabs_info`'s order (`None`: not saved yet).
@@ -1139,6 +1149,20 @@ mod tests {
             let path = std::path::Path::new(&home).join(&relative);
             assert_eq!(tab_tooltip("bracket", path.to_str(), false), format!("~/{}", relative.display()));
         }
+    }
+
+    #[test]
+    fn saved_tabs_show_file_names_and_unsaved_tabs_keep_design_names() {
+        let mut app = app();
+        app.session.doc_mut().name = "Original design name".into();
+        app.session.path = Some("designs/renamed-design.solidcraft".into());
+
+        let mut opened = Session::new(solidcraft_engine::doc::Document::new("Old embedded name"));
+        opened.path = Some("designs/opened-design.solidcraft".into());
+        open_tab(&mut app, opened).unwrap();
+        open_tab(&mut app, Session::new(solidcraft_engine::doc::Document::new("Unsaved design"))).unwrap();
+
+        assert_eq!(tabs_info(&app).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["renamed-design", "opened-design", "Unsaved design"]);
     }
 
     fn app() -> SolveApp {
