@@ -1,0 +1,1 @@
+blend: an equal chamfer whose contact crosses a tangent seam, or lies past a crease, partway along its edge is split there as a round is, where it was refused (its contact line leaving the face)

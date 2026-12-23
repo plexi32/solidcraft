@@ -77,6 +77,63 @@ const BISECTIONS: u32 = 48;
 /// Newton steps of one ball solve.
 const NEWTON_STEPS: u32 = 40;
 
+/// How large the ball rolling along an edge is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BallSize {
+    /// A round's: of this radius all along.
+    Radius(f64),
+    /// An equal chamfer's: at each station the ball whose contacts lie this far from the edge
+    /// along the faces' tangent planes there (`docs/generic-blend.md` §2.1, the chamfer of equal
+    /// setbacks where the wedge varies). At a wedge w the contacts of a ball of radius r are
+    /// r / tan(w / 2) from the edge, so r is the setback times tan(w / 2).
+    Setback(f64),
+}
+
+impl BallSize {
+    /// The ball that touches both feet of a chamfer of these offsets from its two faces: of
+    /// their radius where they are one to rounding, as a constant solver rolls one
+    /// (`fillet_executive::session::ball_regular::rolls_a_ball`); `None` where they differ.
+    #[must_use]
+    pub fn of_offsets([r0, r1]: [f64; 2]) -> Option<Self> {
+        (r0 > 0.0 && (r1 - r0).abs() <= EFF_ZERO * (1.0 + r0)).then_some(Self::Radius(r0))
+    }
+
+    /// The radius asked, or the setback.
+    const fn length(self) -> f64 {
+        match self {
+            Self::Radius(r) | Self::Setback(r) => r,
+        }
+    }
+
+    /// The ball's radius where the faces' normals at its contacts are `n` (unit, out of the
+    /// material). They stand pi - w apart, w the wedge, so tan(w / 2) is |n0 + n1| / |n0 - n1|.
+    /// Not finite where the normals are one.
+    fn radius_at(self, n: [Vec3; 2]) -> f64 {
+        match self {
+            Self::Radius(r) => r,
+            Self::Setback(d) => d * (n[0] + n[1]).length() / (n[0] - n[1]).length(),
+        }
+    }
+
+    /// A radius the ball on `e` is held to for the Join's budget, which falls as the radius
+    /// grows: a round's own; a setback's from the turn of the faces at `e` (`manifold_turn_at`,
+    /// at most a right angle, so on an acute wedge the radius comes out larger and the budget
+    /// smaller).
+    ///
+    /// # Errors
+    /// Those of the measure.
+    fn budget_radius(self, k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+        match self {
+            Self::Radius(r) => Ok(r),
+            Self::Setback(d) => {
+                let at = edge::interval(b, e)?.evaluate(0.34);
+                let turn = crate::blend::fillet_solver::p1::manifold_turn_at(k, b, e, at)?;
+                Ok(d / crate::math::det::tan(0.5 * turn))
+            }
+        }
+    }
+}
+
 /// The faces a side's contact may lie on, and which of their edges are seams the ball crosses
 /// exactly (tangent within the Join budget).
 struct Side {
@@ -192,7 +249,7 @@ pub fn contact_crossings(
     e: EdgeId,
     radius: f64,
 ) -> Result<Option<Vec<f64>>> {
-    let (crossings, _) = crossings_and_roll(k, b, e, radius)?;
+    let (crossings, _) = crossings_and_roll(k, b, e, BallSize::Radius(radius))?;
     Ok(crossings.map(|found| found.into_iter().map(|(t, _, _)| t).collect()))
 }
 
@@ -204,9 +261,9 @@ fn crossings_and_roll(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
-    radius: f64,
+    size: BallSize,
 ) -> Result<(Option<Vec<Crossing>>, Vec<RolledCrease>)> {
-    if !(radius.is_finite() && radius > 0.0) {
+    if !(size.length().is_finite() && size.length() > 0.0) {
         return Ok((None, Vec::new()));
     }
     let faces = edge::faces(b, e, None)?;
@@ -214,8 +271,12 @@ fn crossings_and_roll(
         return Ok((None, Vec::new()));
     };
     let (f0, f1) = (*f0, *f1);
+    let largest = size.budget_radius(k, b, e)?;
+    if !largest.is_finite() {
+        return Ok((None, Vec::new()));
+    }
     let budget_deg = crate::blend::blend_corner::join_within_xsect_tolerance_deg(
-        radius,
+        largest,
         crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
         ROLL_TANGENCY_DEG,
     );
@@ -244,7 +305,7 @@ fn crossings_and_roll(
         return Ok((None, Vec::new()));
     }
     let ball = |b: &mut Brep, t: f64| -> Result<Option<[Contact; 2]>> {
-        ball_at(k, b, &curve, t, radius, convex, &sides)
+        ball_at(k, b, &curve, t, size, convex, &sides)
     };
     let mut out = Vec::new();
     let mut rolled: Vec<(EdgeId, f64)> = Vec::new();
@@ -427,15 +488,33 @@ fn crossings_off_junctions(
 /// # Errors
 /// Those of the topology queries and the tangency tests.
 pub fn may_cross_seams(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]) -> Result<bool> {
-    if edges.len() != radii.len() {
+    let sizes: Vec<BallSize> = radii.iter().map(|&r| BallSize::Radius(r)).collect();
+    balls_may_cross_seams(k, b, edges, &sizes)
+}
+
+/// [`may_cross_seams`] for balls of the matching size of `sizes`.
+///
+/// # Errors
+/// As [`may_cross_seams`], and those of the edges' wedges.
+pub fn balls_may_cross_seams(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[BallSize],
+) -> Result<bool> {
+    if edges.len() != sizes.len() {
         return Ok(false);
     }
-    for (&e, &radius) in edges.iter().zip(radii) {
-        if !(radius.is_finite() && radius > 0.0) {
+    for (&e, &size) in edges.iter().zip(sizes) {
+        if !(size.length().is_finite() && size.length() > 0.0) {
+            continue;
+        }
+        let largest = size.budget_radius(k, b, e)?;
+        if !largest.is_finite() {
             continue;
         }
         let budget_deg = crate::blend::blend_corner::join_within_xsect_tolerance_deg(
-            radius,
+            largest,
             crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
             ROLL_TANGENCY_DEG,
         );
@@ -461,17 +540,31 @@ pub fn split_at_contact_crossings(
     edges: &[EdgeId],
     radii: &[f64],
 ) -> Result<Option<SeamSplit>> {
-    if edges.len() != radii.len() {
+    let sizes: Vec<BallSize> = radii.iter().map(|&r| BallSize::Radius(r)).collect();
+    split_at_ball_crossings(k, b, edges, &sizes)
+}
+
+/// [`split_at_contact_crossings`] for balls of the matching size of `sizes`.
+///
+/// # Errors
+/// As [`split_at_contact_crossings`], and those of the edges' wedges.
+pub fn split_at_ball_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[BallSize],
+) -> Result<Option<SeamSplit>> {
+    if edges.len() != sizes.len() {
         return Ok(None);
     }
     let mut found = Vec::new();
     let mut rolled_creases: Vec<(EdgeId, f64)> = Vec::new();
-    for (&e, &r) in edges.iter().zip(radii) {
+    for (&e, &size) in edges.iter().zip(sizes) {
         // every edge of the pass is rolled over in its session, split or not: the creases any
         // of them rolls over
         // an edge whose crossings are not decided is not split, but the creases its solved
         // stations' contacts lie past are rolled over all the same
-        let (crossings, creases) = crossings_and_roll(k, b, e, r)?;
+        let (crossings, creases) = crossings_and_roll(k, b, e, size)?;
         let crossings = crossings.unwrap_or_default();
         let ts = crossings_off_junctions(b, e, edges, crossings)?;
         for (g, turn) in creases {
@@ -673,7 +766,7 @@ fn tangent_beyond(
     Ok(edge::faces(b, g, None)?.into_iter().find(|&f| f != face))
 }
 
-/// The ball of radius `radius` at `t` along `curve`, on `sides`, by Newton's method on the
+/// The ball of size `size` at `t` along `curve`, on `sides`, by Newton's method on the
 /// contacts' tangent planes; `None` where it does not converge or a side has no face holding
 /// its contact.
 #[allow(clippy::too_many_arguments)]
@@ -682,7 +775,7 @@ fn ball_at(
     b: &mut Brep,
     curve: &crate::curve::curve::Curve,
     t: f64,
-    radius: f64,
+    size: BallSize,
     convex: bool,
     sides: &[Side; 2],
 ) -> Result<Option<[Contact; 2]>> {
@@ -713,8 +806,14 @@ fn ball_at(
     }
     let mut centre = p;
     let mut contacts: Option<[Contact; 2]> = None;
+    let mut radius = size.radius_at(normals);
     for _ in 0..NEWTON_STEPS {
         let [n0, n1] = normals;
+        // a setback's ball follows the wedge at its contacts
+        radius = size.radius_at(normals);
+        if !radius.is_finite() {
+            return Ok(None);
+        }
         let [q0, q1] = feet;
         // n_i . c = n_i . q_i + s r, tangent . c = tangent . p
         let Some(next) = solve3(
@@ -766,9 +865,9 @@ fn ball_at(
 /// The contact of the ball of radius `radius` about `centre` on `side`, and its face's normal
 /// there: of the feet of `centre` on the side's faces that hold them, the one whose distance
 /// misses the radius least (the first of equals); `None` where no face holds its foot. The faces
-/// are taken nearest box first, and one is passed over once its box ([`whole_face_box`]) is further from `centre` than the radius by
-/// more than the least miss found: every foot it holds is within the body's tolerance of the
-/// face, so none of them misses by less.
+/// are taken nearest box first, and one is passed over once its box ([`whole_face_box`]) is
+/// further from `centre` than the radius by more than the least miss found: every foot it holds
+/// is within the body's tolerance of the face, so none of them misses by less.
 ///
 /// # Errors
 /// Those of the drops, the normals and the classifications.

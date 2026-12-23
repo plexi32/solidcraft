@@ -464,6 +464,21 @@ struct SecondBase<'target> {
 /// (`edge::vertices`): the clean-up keeps an edge by its id only while it has those ends.
 type CleanupKeptEdges = BTreeMap<EdgeId, Vec<Option<VertexId>>>;
 
+/// How a chamfer's sizes were read along its edge ([`FilletSession::measured_chamfers`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasuredChamfer {
+    /// The edge.
+    pub edge: EdgeId,
+    /// The wedge (radians) the sizes were read at: its chain's, or its own.
+    pub wedge: f64,
+    /// Whether the sizes are held at every station, not only where the wedge is `wedge`.
+    pub stationwise: bool,
+    /// Whether it is so held on an open chain (T-7073).
+    pub open_held: bool,
+    /// The offsets from supports 1 and 2 at `wedge`; along the whole edge unless `stationwise`.
+    pub offsets: [f64; 2],
+}
+
 /// (not upstream) How a chamfer's sizes are measured
 /// ([`FilletSession::set_chamfers_as_before`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,6 +597,12 @@ struct SessionObjects<'target> {
     /// station, which main keeps on one offset: the held chamfer's room checks
     /// (`check_station_room`) are theirs alone.
     open_held_chamfers: Vec<EdgeId>,
+    /// How the last preparation of chamfers measured each edge's
+    /// ([`FilletSession::measured_chamfers`]).
+    measured_chamfers: Vec<MeasuredChamfer>,
+    /// The measures given for edges that are pieces of others
+    /// ([`FilletSession::set_measured_as`]).
+    measured_as: Vec<MeasuredChamfer>,
     /// (not upstream) How knife edges take a chamfer's distances
     /// ([`FilletSession::set_chamfers_as_before`]).
     measure: ChamferMeasure,
@@ -2276,6 +2297,8 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
+                measured_chamfers: Vec::new(),
+                measured_as: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
@@ -3975,6 +3998,21 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which rolls the rounds over.
     pub fn set_seam_split(&mut self, on: bool) {
         self.executive.seam_split = on;
+    }
+
+    /// Not upstream: how [`Self::prepare_chamfers_along`] measured each edge's chamfer, one per
+    /// edge that is no knife edge.
+    #[must_use]
+    pub fn measured_chamfers(&self) -> &[MeasuredChamfer] {
+        &self.objects.measured_chamfers
+    }
+
+    /// Not upstream: the chamfers of the edges `measures` names are measured so, not at the
+    /// wedges of their own chain: the pieces of an edge split where its contact crosses a seam
+    /// ([`crate::blend::contact_crossings`]) keep the edge's own measure, so the split moves no
+    /// rail. Empty by default. Set it before [`Self::prepare_chamfers_along`].
+    pub fn set_measured_as(&mut self, measures: Vec<MeasuredChamfer>) {
+        self.objects.measured_as = measures;
     }
 
     /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that

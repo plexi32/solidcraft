@@ -65,13 +65,15 @@ use solidcore::blend::chain_seams::{
 use solidcore::blend::chamfer_side::{
     faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
 };
-use solidcore::blend::contact_crossings::{may_cross_seams, split_at_contact_crossings};
+use solidcore::blend::contact_crossings::{
+    balls_may_cross_seams, may_cross_seams, split_at_ball_crossings, BallSize,
+};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
 use solidcore::blend::fillet_executive::session::{
-    FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    FilletObject, FilletSession, MeasuredChamfer, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -1332,6 +1334,9 @@ struct Pass<'a> {
     /// (`FilletSession::set_seam_split`), so only that pass rolls over and builds its corners
     /// for those pieces' ends. `false` for every other pass.
     seam_split: bool,
+    /// How the chamfers of edges that are pieces of others are measured
+    /// (`FilletSession::set_measured_as`); empty but for the split pass.
+    measured: &'a [MeasuredChamfer],
 }
 
 /// A blend's concave-overflow trim (owner 2026-12-06: overflow builds, never a new refusal):
@@ -1781,8 +1786,30 @@ fn split_from_before(
     }
 }
 
-/// The pass `p`, a constant round, run again with each of its edges split where its ball's
-/// contact crosses a tangent seam of the faces it rolls on
+/// How a session measures the chamfers of `sizes` on `edges`
+/// ([`FilletSession::measured_chamfers`]); `b` as it came in.
+///
+/// # Errors
+/// Those of the preparation.
+fn measured_chamfers(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[ChamferSize],
+) -> solidcore::Result<Vec<MeasuredChamfer>> {
+    b.with_rollback(
+        |b| {
+            let mut s = FilletSession::new(k, b)?;
+            s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
+            s.prepare_chamfers_along(k, edges, sizes, &[])?;
+            Ok(s.measured_chamfers().to_vec())
+        },
+        |_| false,
+    )
+}
+
+/// The pass `p`, a constant round or an equal chamfer, run again with each of its edges split
+/// where its ball's contact crosses a tangent seam of the faces it rolls on
 /// ([`solidcore::blend::contact_crossings`]): a vertex on the edge there, no geometry changed.
 /// Each piece rolls over whole onto the faces its contacts lie on, and the pieces meet on the
 /// ball's section through the seam, where the two faces have one normal (a Join). The split and
@@ -1796,15 +1823,39 @@ fn pass_split_at_contact_crossings(
     b: &mut Brep,
     p: &Pass<'_>,
 ) -> solidcore::Result<Option<std::result::Result<Made, Refused>>> {
-    let Section::Round(radii) = p.section else {
-        return Ok(None);
+    // a constant round's balls, or an equal chamfer's (one that names no face for its first
+    // size), whose contacts are those of the ball its offsets give
+    let mut measures = Vec::new();
+    let balls: Vec<BallSize> = match p.section {
+        Section::Round(radii) => radii.iter().map(|&r| BallSize::Radius(r)).collect(),
+        Section::Chamfer { sizes, along: [] } => {
+            measures = measured_chamfers(k, b, p.edges, sizes)?;
+            p.edges
+                .iter()
+                .zip(sizes)
+                .filter_map(|(e, size)| {
+                    let m = measures.iter().find(|m| m.edge == *e)?;
+                    let ChamferSize::Distances([d1, d2]) = *size else {
+                        return None;
+                    };
+                    if d1.total_cmp(&d2).is_ne() {
+                        None
+                    } else if m.stationwise {
+                        Some(BallSize::Setback(d1))
+                    } else {
+                        BallSize::of_offsets(m.offsets)
+                    }
+                })
+                .collect()
+        }
+        _ => return Ok(None),
     };
-    if radii.len() != p.edges.len() || !p.laws.is_empty() || !p.setbacks.is_empty() {
+    if balls.len() != p.edges.len() || !p.laws.is_empty() || !p.setbacks.is_empty() {
         return Ok(None);
     }
     b.with_rollback(
         |b| {
-            let Some(split) = split_at_contact_crossings(k, b, p.edges, radii)? else {
+            let Some(split) = split_at_ball_crossings(k, b, p.edges, &balls)? else {
                 return Ok(None);
             };
             let pieces = split.pieces;
@@ -1816,11 +1867,24 @@ fn pass_split_at_contact_crossings(
             let mut edges = Vec::new();
             let mut sizes = Vec::new();
             let mut turns = Vec::new();
-            for ((each, &radius), &e) in pieces.iter().zip(radii).zip(p.edges) {
+            let mut chamfers = Vec::new();
+            let mut measured = Vec::new();
+            for (i, ((each, &ball), &e)) in pieces.iter().zip(&balls).zip(p.edges).enumerate() {
                 let turn = p.edge_turns.iter().find(|(x, _)| *x == e).map(|&(_, t)| t);
                 for &piece in each {
                     edges.push(piece);
-                    sizes.push(radius);
+                    match (p.section, ball) {
+                        (Section::Chamfer { sizes, .. }, _) => {
+                            chamfers.extend(sizes.get(i));
+                            measured.extend(
+                                measures
+                                    .iter()
+                                    .find(|m| m.edge == e)
+                                    .map(|&m| MeasuredChamfer { edge: piece, ..m }),
+                            );
+                        }
+                        (_, BallSize::Radius(r) | BallSize::Setback(r)) => sizes.push(r),
+                    }
                     if let Some(t) = turn {
                         turns.push((piece, t));
                     }
@@ -1828,9 +1892,17 @@ fn pass_split_at_contact_crossings(
             }
             let again = Pass {
                 edges: &edges,
-                section: Section::Round(&sizes),
+                section: if p.section.chamfer() {
+                    Section::Chamfer {
+                        sizes: &chamfers,
+                        along: &[],
+                    }
+                } else {
+                    Section::Round(&sizes)
+                },
                 edge_turns: &turns,
                 seam_split: true,
+                measured: &measured,
                 ..p.clone()
             };
             let mut stopped = Stopped::default();
@@ -1916,6 +1988,7 @@ fn pass_on(
         s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
+        s.set_measured_as(p.measured.to_vec());
         // read as the corners are made
         s.set_turns(match p.turn {
             // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
@@ -2169,6 +2242,7 @@ fn together<'a>(
         contract,
         trim,
         seam_split: false,
+        measured: &[],
     }
 }
 
@@ -2328,6 +2402,7 @@ fn crossing_end_passes(
             contract,
             trim,
             seam_split: false,
+            measured: &[],
         };
         pass_or_refuse(k, b, p).map(|result| result.map(|_| ()))
     };
@@ -2645,6 +2720,7 @@ fn overflow_first(
             contract,
             trim,
             seam_split: false,
+            measured: &[],
         };
         // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
         // trace alone has no section where it runs on into unblended sides) is not classified:
@@ -6362,9 +6438,38 @@ fn blend_on_body_inner(
                 contract,
                 trim,
                 seam_split: false,
+                measured: &[],
             };
             let mut stopped = Stopped::default();
-            let refused = match pass(k, b, p, &mut stopped)? {
+            // an equal chamfer whose contact may cross a tangent seam, as for the rounds below:
+            // noted while the routes first run, split where it crosses in the last try
+            let split_state = seam_split();
+            let may_cross = split_state != SeamSplit::Off && {
+                let balls: Vec<BallSize> = each.iter().map(|&d| BallSize::Setback(d)).collect();
+                match balls_may_cross_seams(k, b, &picked, &balls) {
+                    Ok(may) => may,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => false,
+                }
+            };
+            let saved = if may_cross && split_state == SeamSplit::Armed {
+                b.snapshot().ok()
+            } else {
+                None
+            };
+            if may_cross && split_state != SeamSplit::Armed {
+                let _ = SEAM_SPLIT.try_with(|c| c.set(SeamSplit::Watching(true)));
+            }
+            let log_before = saved.is_some().then(|| k.blend_face_log.clone());
+            let mut made = pass(k, b, p.clone(), &mut stopped)?;
+            if made.is_err() {
+                if let Some((saved, log)) = saved.zip(log_before) {
+                    if let Some(split) = split_from_before(k, b, &p, saved, log)? {
+                        made = Ok(split);
+                    }
+                }
+            }
+            let refused = match made {
                 Ok(_) => None,
                 Err(Refused::Corner(corner)) => Some(Error::CornerRefused { corner }),
                 Err(Refused::Error(e)) => Some(e),
@@ -6544,6 +6649,7 @@ fn blend_on_body_inner(
         contract,
         trim,
         seam_split: false,
+        measured: &[],
     };
     // a round whose ball's contact may cross a tangent seam of the faces it rolls on partway
     // along an edge: the body as it is before the pass, for the pass again with each such edge
@@ -9145,6 +9251,7 @@ fn chamfer_sides_once(
                 contract,
                 trim,
                 seam_split: false,
+                measured: &[],
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 // A fixed angle scales both setbacks with the first distance. Explicit
@@ -9531,6 +9638,7 @@ pub fn fillet_variable_chain_from_section(
                 contract,
                 trim,
                 seam_split: false,
+                measured: &[],
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 return Ok(Err(e));
@@ -9646,6 +9754,7 @@ fn fillet_variable_impl(
                 contract,
                 trim,
                 seam_split: false,
+                measured: &[],
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 return Ok(Err(named(e)));

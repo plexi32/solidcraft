@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends runs the same fillet session code as a chamfer split at its seam crossings (coupled with blend-chamfer-split-at-seam-crossings)

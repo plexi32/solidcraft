@@ -34,7 +34,7 @@
 //! most `RAIL_PIECES` of them for each face, each halved at most `RAIL_DEPTH` times; the fold
 //! bound's boxes likewise, at most `FOLD_BOXES`, each halved at most `FOLD_DEPTH` times).
 
-use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
+use super::ball_regular::{ball_section_at, ball_section_from, ops_of, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
@@ -183,6 +183,11 @@ pub(super) struct Inputs {
     /// the second hop and the other side's trial in [`rails_wholly_past`], and
     /// [`seam_section_end`]); every other round rolls over as before.
     pub(super) seam_split: bool,
+    /// A chamfer that holds one setback at every station (docs/generic-blend.md §2.1): the
+    /// ball's radius there is the setback's for the section's own wedge, so each section is
+    /// judged by the offsets it was solved with ([`section_offsets`]) and `offsets` are only
+    /// those the solver was last set to. Only in a seam split (`seam_split`).
+    pub(super) stationwise: bool,
 }
 
 impl FilletSession<'_> {
@@ -244,7 +249,8 @@ impl FilletSession<'_> {
         let mut own_decisions: Vec<Option<Result<Decision>>> = all_inputs
             .iter()
             .map(|own| {
-                own.as_ref().map(|own| {
+                // the closed form takes one offset for the whole edge
+                own.as_ref().filter(|own| !own.stationwise).map(|own| {
                     tangent_rollover_supports(
                         k,
                         &mut *self.objects.target,
@@ -287,6 +293,7 @@ impl FilletSession<'_> {
             let closed = if lone || apart != Apart::No {
                 match own_decisions.get_mut(i).and_then(Option::take) {
                     Some(decision) => decision?,
+                    None if inputs.stationwise => None,
                     None => {
                         return Err(defect(
                             "a round's own roll-over decision is not there: one is made for \
@@ -502,7 +509,12 @@ impl FilletSession<'_> {
             section,
             Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
         );
-        if !matches!(object, SolverObject::ConstantRadius(_)) || !rolls {
+        // a chamfer that holds one setback at every station rolls by its own sections, in a
+        // seam split only: every other one is left to the trace, as before
+        let stationwise = self.executive.seam_split
+            && matches!(object, SolverObject::ConstantDistance(_))
+            && base.station_setback().is_some();
+        if !(matches!(object, SolverObject::ConstantRadius(_)) || stationwise) || !rolls {
             return Ok(None);
         }
         let tangency = base.tangency_tolerance;
@@ -543,6 +555,7 @@ impl FilletSession<'_> {
             tangency,
             chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
             seam_split: self.executive.seam_split,
+            stationwise,
         }))
     }
 
@@ -673,17 +686,44 @@ fn roll_solver_surface(
     Ok(())
 }
 
+/// The rails' signed offsets at `section`: the solver's one pair (`inputs.offsets`), or for a
+/// chamfer that holds its setback at every station ([`Inputs::stationwise`]) those of the ball
+/// the section was solved with, which the solver's offset surfaces are set to.
+///
+/// # Errors
+/// Those of setting the offsets up; a missing offset surface.
+fn section_offsets(
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    section: &TsectPnt,
+) -> Result<[f64; 2]> {
+    if !inputs.stationwise {
+        return Ok(inputs.offsets);
+    }
+    ops_of(solver).setup_offset_values(section, None)?;
+    let mut offsets = [0.0; 2];
+    for (rail, offset) in offsets.iter_mut().enumerate() {
+        *offset = solver
+            .base()
+            .surface(rail)?
+            .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?
+            .surface
+            .offset_distance();
+    }
+    Ok(offsets)
+}
+
 /// The ball's sections of `solver` at each of `ts` along `curve`, its filleted edge's curve
 /// (each solved from the one before as its fallback guess), or `None` where one is not found
-/// or is not the ball of radii `offsets` there ([`is_ball_at`], each rail's contact read past
-/// its base's domain where `past_domain` says). With `walk` (a piece of an edge split at a
+/// or is not the ball of `inputs`' radii there ([`section_offsets`], [`is_ball_at`],
+/// each rail's contact read past its base's domain where `past_domain` says). With `walk` (a piece of an edge split at a
 /// tangent seam), each section is walked from the one before ([`section_walked`]).
 #[allow(clippy::too_many_arguments)]
 fn sections(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
-    offsets: &[f64; 2],
+    inputs: &Inputs,
     past_domain: [bool; 2],
     curve: &Curve,
     ts: &[f64],
@@ -706,7 +746,7 @@ fn sections(
                 k,
                 target,
                 solver,
-                offsets,
+                inputs,
                 curve,
                 t,
                 previous_t.zip(out.last()),
@@ -725,7 +765,8 @@ fn sections(
         let Some(section) = solved else {
             return Ok(None);
         };
-        if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
+        let offsets = section_offsets(solver, inputs, &section)?;
+        if !is_ball_at(k, target, solver, &offsets, past_domain, curve, t, &section)? {
             return Ok(None);
         }
         out.push(section);
@@ -755,7 +796,7 @@ fn section_walked(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
-    offsets: &[f64; 2],
+    inputs: &Inputs,
     curve: &Curve,
     t: f64,
     previous: Option<(f64, &TsectPnt)>,
@@ -772,7 +813,6 @@ fn section_walked(
     let Some((t0, start)) = previous else {
         return Ok(first);
     };
-    let reach = 2.0 * offsets.iter().fold(0.0_f64, |m, o| m.max(o.abs()));
     let near = |k: &Kernel,
                 solver: &mut SolverObject,
                 from: &TsectPnt,
@@ -780,12 +820,19 @@ fn section_walked(
                 to: &TsectPnt,
                 to_t: f64|
      -> Result<bool> {
+        let from_offsets = section_offsets(solver, inputs, from)?;
         let a = crate::blend::fillet_solver::p2::eval_offset(
             k,
             solver.base_mut(),
             0,
             from.uv_pos(side_of(0)),
         )?;
+        let to_offsets = section_offsets(solver, inputs, to)?;
+        let reach = 2.0
+            * from_offsets
+                .iter()
+                .chain(&to_offsets)
+                .fold(0.0_f64, |m, o| m.max(o.abs()));
         let b = crate::blend::fillet_solver::p2::eval_offset(
             k,
             solver.base_mut(),
@@ -953,12 +1000,11 @@ fn end_contact_beside(
     target: &mut Brep,
     solver: &SolverObject,
     inputs: &Inputs,
-    rail: usize,
+    (rail, offsets): (usize, [f64; 2]),
     face: FaceId,
     uv: Point2,
 ) -> Result<bool> {
-    let (Some(slot), Some(&offset)) = (solver.base().surface(rail)?, inputs.offsets.get(rail))
-    else {
+    let (Some(slot), Some(&offset)) = (solver.base().surface(rail)?, offsets.get(rail)) else {
         return Ok(false);
     };
     let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
@@ -1239,6 +1285,7 @@ fn rolled_end_unbuilt(
             tangency: inputs.tangency,
             chamfer: inputs.chamfer,
             seam_split: inputs.seam_split,
+            stationwise: inputs.stationwise,
         };
         let off = probe(sides_wholly_off(k, target, solver, &trial, false));
         *solver.base_mut() = saved.clone();
@@ -1614,7 +1661,8 @@ fn sides_wholly_off(
             return Ok(None);
         };
         let past = read_past(solver, inputs, onto)?;
-        if !is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &section)? {
+        let offsets = section_offsets(solver, inputs, &section)?;
+        if !is_ball_at(k, on, solver, &offsets, past, &curve, t, &section)? {
             return Ok(None);
         }
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
@@ -1636,7 +1684,7 @@ fn sides_wholly_off(
                         on,
                         solver,
                         inputs,
-                        rail,
+                        (rail, offsets),
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
                         section.uv_pos(side_of(rail)),
                     )?;
@@ -1676,12 +1724,11 @@ fn end_on_far_edge(
     target: &mut Brep,
     solver: &SolverObject,
     inputs: &Inputs,
-    rail: usize,
+    (rail, offsets): (usize, [f64; 2]),
     candidates: &[Rollover],
     uv: Point2,
 ) -> Result<bool> {
-    let (Some(slot), Some(&offset)) = (solver.base().surface(rail)?, inputs.offsets.get(rail))
-    else {
+    let (Some(slot), Some(&offset)) = (solver.base().surface(rail)?, offsets.get(rail)) else {
         return Ok(false);
     };
     let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
@@ -1922,7 +1969,7 @@ fn carried_rolled(
         k,
         target,
         solver,
-        &inputs.offsets,
+        inputs,
         past_domain,
         &sides.curve,
         &sides.ts,
@@ -1946,7 +1993,18 @@ fn carried_rolled(
         inputs.tangency
     };
     let last = rolled.len().saturating_sub(1);
+    // each rail's largest offset over the sections: the fold test below holds for every smaller
+    // one of its sign (`1 - k d` is linear in `d`, and 1 at `d = 0`)
+    let mut largest = inputs.offsets;
     for (index, section) in rolled.iter().enumerate() {
+        let offsets = section_offsets(solver, inputs, section)?;
+        if inputs.stationwise {
+            for (most, own) in largest.iter_mut().zip(offsets) {
+                if index == 0 || own.abs() > most.abs() {
+                    *most = own;
+                }
+            }
+        }
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
                 continue;
@@ -2024,7 +2082,17 @@ fn carried_rolled(
             }
             if off(classify(k, target, rollover.face, uv, tolerance)?)
                 && !(inputs.seam_split && (index == 0 || index == last))
-                    .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
+                    .then(|| {
+                        end_contact_beside(
+                            k,
+                            target,
+                            solver,
+                            inputs,
+                            (rail, offsets),
+                            rollover.face,
+                            uv,
+                        )
+                    })
                     .transpose()?
                     .unwrap_or(false)
             {
@@ -2037,10 +2105,12 @@ fn carried_rolled(
         return Ok(false);
     };
     for (rail, rollover) in rollovers.iter().enumerate() {
-        let (Some(rollover), Some(&offset)) = (rollover, inputs.offsets.get(rail)) else {
+        let (Some(rollover), Some(&offset)) = (rollover, largest.get(rail)) else {
             continue;
         };
-        let offset_beyond = if rollover.opposite_normals {
+        // (a stationwise chamfer's are read off the rolled solver, already signed for the face
+        // beyond)
+        let offset_beyond = if rollover.opposite_normals && !inputs.stationwise {
             -offset
         } else {
             offset

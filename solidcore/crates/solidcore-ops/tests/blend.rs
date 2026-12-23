@@ -2985,6 +2985,29 @@ fn a_round_along_a_tunnel_rim_builds_with_the_other_rim_rounded_first() {
     }
 }
 
+/// The three tunnels above, their wall's rim chamfered by equal distances instead of rounded. A
+/// chamfer's contacts are those of the ball whose feet lie at its setback, so they cross the
+/// climbing seam, and lie past the crease, as the rounds' do, and the chamfer was refused at every
+/// size, its contact line leaving the sliver. Now its edges are split where the contacts cross, as
+/// the rounds' are: a valid body, nothing dropped, its volume within its sections' bounds. (The
+/// part from the app showed this first; it is not included.)
+#[test]
+fn a_chamfer_along_a_tunnel_rim_builds_where_its_contact_crosses_a_seam() {
+    tunnel_rim_blends(13.0, 0.0, false, Blend::Chamfer, &[0.1, 0.2, 0.3]);
+}
+
+/// As [`a_chamfer_along_a_tunnel_rim_builds_where_its_contact_crosses_a_seam`], past a crease.
+#[test]
+fn a_chamfer_along_a_tunnel_side_strip_builds_where_its_contact_lies_past_a_crease() {
+    tunnel_rim_blends(13.0, 12.0, false, Blend::Chamfer, &[0.2, 0.3]);
+}
+
+/// As [`a_chamfer_along_a_tunnel_rim_builds_where_its_contact_crosses_a_seam`], the whole loop.
+#[test]
+fn a_chamfer_along_a_tunnel_rim_loop_builds() {
+    tunnel_rim_blends(13.0, 0.0, true, Blend::Chamfer, &[0.1, 0.2, 0.3]);
+}
+
 /// The wall's rim of [`tunnel_through_a_tilted_wall`]`(ahead, turn, whole)` rounded at each of
 /// `radii` (with `whole`, the rim's whole tangent chain; else its edges up the side, the sliver
 /// arch and the arch ahead):
@@ -2993,6 +3016,17 @@ fn a_round_along_a_tunnel_rim_builds_with_the_other_rim_rounded_first() {
 /// off x, so the cosine of the angle between the wall and the tunnel is at most
 /// m = sin `tilt` + sin 3 (sin `ahead` + sin 3 with no turn).
 fn tunnel_rim_rounds(ahead: f64, turn: f64, whole: bool, radii: &[f64]) {
+    tunnel_rim_blends(ahead, turn, whole, Blend::Round, radii);
+}
+
+/// [`tunnel_rim_rounds`] for rounds or equal chamfers of each of `sizes`. A chamfer of setback d
+/// in a wedge of angle a takes the triangle d^2 sin(a) / 2, the most at a right angle; the wedge
+/// stands between acos m and 180 - acos m, a range about the right angle. The whole rim has two
+/// edges between planes, their wedges 87 and 93 degrees, so the chamfer is held to its setback at
+/// every station. The other tunnels' has one, and the chamfer keeps the offset it has there
+/// (`docs/generic-blend.md` 2.1): d tan(w / 2), w 87 or 93, so at a wedge a its setback is
+/// d tan(w / 2) / tan(a / 2), and the triangle is less as a grows.
+fn tunnel_rim_blends(ahead: f64, turn: f64, whole: bool, kind: Blend, sizes: &[f64]) {
     all_fixes();
     let t = det::tan(3.0_f64.to_radians());
     let wall = |y: f64| -(y + 1.0) * t;
@@ -3038,7 +3072,19 @@ fn tunnel_rim_rounds(ahead: f64, turn: f64, whole: bool, radii: &[f64]) {
     let m = det::sin(tilt) + det::sin(3.0_f64.to_radians());
     let section = |r: f64, a: f64| r * r * (1.0 / det::tan(a / 2.0) - (PI - a) / 2.0);
     let (narrow, wide) = (det::acos(m), PI - det::acos(m));
-    for &r in radii {
+    // the least and the most section
+    let sections = |r: f64| match kind {
+        Blend::Chamfer if whole => (0.5 * r * r * det::sin(narrow), 0.5 * r * r),
+        Blend::Chamfer => {
+            let at = |w: f64, a: f64| {
+                let d = r * det::tan(w.to_radians() / 2.0) / det::tan(a / 2.0);
+                0.5 * d * d * det::sin(a)
+            };
+            (at(87.0, wide), at(93.0, narrow))
+        }
+        _ => (section(r, wide), section(r, narrow)),
+    };
+    for &r in sizes {
         let b = tunnel_through_a_tilted_wall(ahead, turn, whole);
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
@@ -3049,16 +3095,14 @@ fn tunnel_rim_rounds(ahead: f64, turn: f64, whole: bool, radii: &[f64]) {
         }
         let length = rim_length(&b, &edges);
         let before = volume(&b);
-        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+        let made = blend(&b, kind, &edges, &[r], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
         assert!(made.dropped.iter().all(|d| !d), "r {r}: {:?}", made.dropped);
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let taken = before - volume(&b);
-        let ends = 2.0 * r * section(r, narrow);
-        let (low, high) = (
-            length * section(r, wide) - ends,
-            length * section(r, narrow) + ends,
-        );
+        let (least, most) = sections(r);
+        let ends = 2.0 * r * most;
+        let (low, high) = (length * least - ends, length * most + ends);
         assert!(
             low < taken && taken < high,
             "r {r}: {low} < {taken} < {high} (rim {length})"

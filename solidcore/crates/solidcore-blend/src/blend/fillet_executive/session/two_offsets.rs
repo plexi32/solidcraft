@@ -1752,7 +1752,19 @@ impl FilletSession<'_> {
                 }
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
-            measured.push((wedge, stationwise));
+            // a piece of a split edge: measured as the whole edge was
+            let given = edges
+                .get(index)
+                .and_then(|e| self.objects.measured_as.iter().find(|m| m.edge == *e));
+            measured.push(match given {
+                Some(m) => {
+                    if m.open_held {
+                        open_held.push(m.edge);
+                    }
+                    (m.wedge, m.stationwise)
+                }
+                None => (wedge, stationwise),
+            });
         }
         self.objects.open_held_chamfers.extend(open_held);
         // each edge's chamfers (`None` for a knife)
@@ -1972,6 +1984,7 @@ impl FilletSession<'_> {
                 .and_then(|p| p.curved)
                 .map(|(_, r)| r)
         };
+        self.objects.measured_chamfers.clear();
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
         let mut first = Vec::new();
@@ -2022,6 +2035,14 @@ impl FilletSession<'_> {
             }
             first.push(r1);
             second.push(r2);
+            let open_held = self.objects.open_held_chamfers.contains(&id);
+            self.objects.measured_chamfers.push(super::MeasuredChamfer {
+                edge: id,
+                wedge: chamfer.wedge,
+                stationwise,
+                open_held,
+                offsets: [r1, r2],
+            });
             chamfers.push(Some(if stationwise {
                 chamfer.at_every_station()?
             } else {
