@@ -2809,6 +2809,21 @@ fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
 /// the far side to the floor, crossing both spring lines, the far one ahead of x = 0. Made of a
 /// box, two extrusions of one profile (one sheared) and a box turned about z.
 fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64, whole: bool) -> Body {
+    tunnel_with_its_wall_cut(ahead, turn, whole, WallCut::BackTakenAway)
+}
+
+/// How [`tunnel_with_its_wall_cut`] makes the wall: the same body, its rim's edges run the other
+/// way round.
+#[derive(Clone, Copy)]
+enum WallCut {
+    /// What lies behind the wall is subtracted.
+    BackTakenAway,
+    /// What lies ahead of the wall is kept (intersected).
+    FrontKept,
+}
+
+/// [`tunnel_through_a_tilted_wall`], its wall made as `cut` says.
+fn tunnel_with_its_wall_cut(ahead: f64, turn: f64, whole: bool, cut: WallCut) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let (big, spring) = (3.0, 1.2);
     let at = |y: f64, z: f64| [0.0, y, z];
@@ -2874,18 +2889,22 @@ fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64, whole: bool) -> Body {
     let b = boolean(b, tunnel(-1.0, 0.0, 0.0), BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    // what lies behind the wall: x < 0 of a box turned 3 degrees about z, moved to y = -1
+    // what lies behind the wall, x < 0 of a box turned 3 degrees about z and moved to y = -1, or
+    // what lies ahead of it, x > 0 of that box
     let (s, c) = det::sin_cos(3.0_f64.to_radians());
-    let behind = make_box([-20.0, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
-    behind
-        .transform(&[
-            [c, s, 0.0, 0.0],
-            [-s, c, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, -1.0, 0.0, 1.0],
-        ])
-        .unwrap();
-    boolean(b, behind, BooleanOp::Subtract).unwrap().unwrap()
+    let (from, op) = match cut {
+        WallCut::BackTakenAway => (-20.0, BooleanOp::Subtract),
+        WallCut::FrontKept => (0.0, BooleanOp::Intersect),
+    };
+    let side = make_box([from, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+    side.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    boolean(b, side, op).unwrap().unwrap()
 }
 
 /// The wall's rim of [`tunnel_through_a_tilted_wall`] rounded r: up the side, up the sliver arch
@@ -3008,6 +3027,36 @@ fn a_chamfer_along_a_tunnel_rim_loop_builds() {
     tunnel_rim_blends(13.0, 0.0, true, Blend::Chamfer, &[0.1, 0.2, 0.3]);
 }
 
+/// As [`a_chamfer_along_a_tunnel_rim_builds_where_its_contact_crosses_a_seam`], the side ahead
+/// turned 6 and 8 degrees. The chamfer's rail turns where its contact crosses from one face of a
+/// seam to the other, and where that is at a piece's end but for the crossing's own rounding the
+/// strip of its face past the crease is some 1e-8 long: too short for a face of its own, and too
+/// near the end for a trim to tell from it. It was left in the face, and the result was refused
+/// as invalid for its crease (8 degrees at 0.3 and 0.35, 6 degrees at 0.35). The face ends at the
+/// crease now. The volume is bounded as the others'.
+#[test]
+fn a_chamfer_whose_crease_is_at_its_faces_end_ends_there() {
+    let cut = WallCut::BackTakenAway;
+    tunnel_side_chamfers(6.0, cut, &[0.25, 0.35]);
+    tunnel_side_chamfers(8.0, cut, &[0.3, 0.35]);
+}
+
+/// As [`a_chamfer_whose_crease_is_at_its_faces_end_ends_there`], the same bodies with the wall
+/// made by keeping what lies ahead of it: the rim's edges run the other way, so the merge turns
+/// the chamfer's faces over, their surfaces' two parameters swapped. The creased face was not
+/// found again after that and the chamfer was refused at every one of these sizes.
+#[test]
+fn a_creased_chamfer_face_is_found_when_the_merge_turns_it_over() {
+    let cut = WallCut::FrontKept;
+    tunnel_side_chamfers(6.0, cut, &[0.25, 0.35]);
+    tunnel_side_chamfers(8.0, cut, &[0.3, 0.35]);
+}
+
+/// [`tunnel_blends`] for equal chamfers, the faces ahead 13 degrees upward and `turn` sideways.
+fn tunnel_side_chamfers(turn: f64, cut: WallCut, sizes: &[f64]) {
+    tunnel_blends(13.0, turn, false, cut, Blend::Chamfer, sizes);
+}
+
 /// The wall's rim of [`tunnel_through_a_tilted_wall`]`(ahead, turn, whole)` rounded at each of
 /// `radii` (with `whole`, the rim's whole tangent chain; else its edges up the side, the sliver
 /// arch and the arch ahead):
@@ -3027,6 +3076,11 @@ fn tunnel_rim_rounds(ahead: f64, turn: f64, whole: bool, radii: &[f64]) {
 /// (`docs/generic-blend.md` 2.1): d tan(w / 2), w 87 or 93, so at a wedge a its setback is
 /// d tan(w / 2) / tan(a / 2), and the triangle is less as a grows.
 fn tunnel_rim_blends(ahead: f64, turn: f64, whole: bool, kind: Blend, sizes: &[f64]) {
+    tunnel_blends(ahead, turn, whole, WallCut::BackTakenAway, kind, sizes);
+}
+
+/// [`tunnel_rim_blends`] on [`tunnel_with_its_wall_cut`].
+fn tunnel_blends(ahead: f64, turn: f64, whole: bool, cut: WallCut, kind: Blend, sizes: &[f64]) {
     all_fixes();
     let t = det::tan(3.0_f64.to_radians());
     let wall = |y: f64| -(y + 1.0) * t;
@@ -3085,7 +3139,7 @@ fn tunnel_rim_blends(ahead: f64, turn: f64, whole: bool, kind: Blend, sizes: &[f
         _ => (section(r, wide), section(r, narrow)),
     };
     for &r in sizes {
-        let b = tunnel_through_a_tilted_wall(ahead, turn, whole);
+        let b = tunnel_with_its_wall_cut(ahead, turn, whole, cut);
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
         if whole {

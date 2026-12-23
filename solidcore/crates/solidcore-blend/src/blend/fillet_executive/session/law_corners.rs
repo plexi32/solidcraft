@@ -239,6 +239,18 @@ impl FilletSession<'_> {
     fn split_noted_faces(&mut self, k: &mut Kernel, noted: &[RadiusCornerSurface]) -> Result<()> {
         let serial = self.objects.target_serial;
         let mut found = vec![false; noted.len()];
+        // the merge turns a face over by swapping its surface's parameters (`orient`), so a
+        // chamfer noted at its creases is looked for swapped too, its knots then the other way
+        let mut turned: Vec<Option<Surface>> = Vec::with_capacity(noted.len());
+        for entry in noted {
+            turned.push(if entry.chord_creases {
+                let mut copy = entry.surface.clone();
+                copy.swap_uv(k)?;
+                Some(copy)
+            } else {
+                None
+            });
+        }
         let key_of = move |entity| p3::topology_ref(serial, entity);
         for face in brep_faces(self.objects.target, None)? {
             // (a face of a round rebuilt at its law's corners below is gone)
@@ -257,11 +269,17 @@ impl FilletSession<'_> {
                 if entry.surface.approx_eq(k, surface)?
                     || (entry.chord_creases && same_procedural_blend(k, &entry.surface, surface)?)
                 {
-                    fillet = Some(index);
+                    fillet = Some((index, false));
                     break;
                 }
+                if let Some(Some(over)) = turned.get(index) {
+                    if same_procedural_blend(k, over, surface)? {
+                        fillet = Some((index, true));
+                        break;
+                    }
+                }
             }
-            let Some(index) = fillet else {
+            let Some((index, swapped)) = fillet else {
                 continue;
             };
             if let Some(slot) = found.get_mut(index) {
@@ -270,7 +288,27 @@ impl FilletSession<'_> {
             let Some(entry) = noted.get(index) else {
                 continue;
             };
-            let (u_knots, v_knots) = &entry.knots;
+            let (u_knots, v_knots) = if swapped {
+                (&entry.knots.1, &entry.knots.0)
+            } else {
+                (&entry.knots.0, &entry.knots.1)
+            };
+            // a crease within the body's tolerance of the surface's end leaves no face beyond it:
+            // the face is not split there, and its surface is cut off at the crease below
+            let mut split_at = [u_knots.clone(), v_knots.clone()];
+            let mut end_creases: Vec<(SurfParamType, f64)> = Vec::new();
+            if entry.chord_creases {
+                let tol = self.objects.target.tolerance();
+                for (knots, along) in split_at
+                    .iter_mut()
+                    .zip([SurfParamType::U, SurfParamType::V])
+                {
+                    let ends = creases_at_ends(surface, along, tol)?;
+                    knots.retain(|knot| !ends.contains(knot));
+                    end_creases.extend(ends.into_iter().map(|knot| (along, knot)));
+                }
+            }
+            let [split_u, split_v] = &split_at;
             let mut pieces = with_target_env_of(&mut self.objects, k, |k, b, env, _| {
                 let key_of = env.key_of;
                 let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
@@ -278,7 +316,7 @@ impl FilletSession<'_> {
                     type_code: kind,
                 };
                 crate::topology::brep::p10::subdivide_face_at_knots(
-                    k, b, env, &curve_ref, face, u_knots, v_knots,
+                    k, b, env, &curve_ref, face, split_u, split_v,
                 )
             })?;
             if !pieces.contains(&face) {
@@ -289,6 +327,11 @@ impl FilletSession<'_> {
             // of the turn).
             let target = &mut *self.objects.target;
             for &piece in &pieces {
+                // (a trim takes a parameter so near the surface's end as the end itself: the
+                // strip past an end crease is split off instead, exactly at its knot)
+                for &(along, knot) in &end_creases {
+                    end_at_crease(k, target, piece, along, knot)?;
+                }
                 let bx =
                     calculate_uv_domain_from_uv_trim_curves(k, target, piece, true, false, false)?
                         .domain;
@@ -792,6 +835,102 @@ fn same_procedural_blend(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
         return Ok(false);
     };
     Ok(a.net().approx_eq(b.net()) && a.same_definition(k, b)?)
+}
+
+/// The first and the last interior knot of the chamfer `surface` along `along` where the strip
+/// from it to the surface's end there is no longer than `tol`: the longest line of the strip's
+/// own control points that way, which no iso line of it is longer than. Only a knot of full
+/// multiplicity, whose strip is one Bézier piece of the net's end rows, and only a net of
+/// equal weights, as a crease is noted on
+/// ([`crate::surface::procedural_blend::ProceduralBlend::chord_creases`]).
+///
+/// # Errors
+///
+/// Those of the net's knots and control points.
+fn creases_at_ends(surface: &Surface, along: SurfParamType, tol: f64) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+        return Ok(out);
+    };
+    let net = pb.net();
+    let degree = net.degree(along);
+    let (knots, mults) = net.knots(along, None)?;
+    let points = net.control_point_net()?;
+    let along_u = along == SurfParamType::U;
+    let (rows, columns) = if along_u {
+        (points.u_count, points.v_count)
+    } else {
+        (points.v_count, points.u_count)
+    };
+    let interior = knots.len().saturating_sub(2);
+    if interior == 0 || rows <= degree {
+        return Ok(out);
+    }
+    let at = |row: usize, column: usize| {
+        let (i, j) = if along_u {
+            (row, column)
+        } else {
+            (column, row)
+        };
+        points.points.get(i * points.v_count + j).copied()
+    };
+    for (place, first_row) in [(1, 0), (interior, rows - degree - 1)] {
+        let (Some(&knot), Some(&mult)) = (knots.get(place), mults.get(place)) else {
+            continue;
+        };
+        if mult < degree {
+            continue;
+        }
+        let mut longest = 0.0_f64;
+        for column in 0..columns {
+            let mut length = 0.0;
+            for row in first_row..first_row + degree {
+                let (Some(p), Some(q)) = (at(row, column), at(row + 1, column)) else {
+                    return Ok(out);
+                };
+                length += p.distance(q);
+            }
+            longest = longest.max(length);
+        }
+        if longest <= tol {
+            out.push(knot);
+        }
+    }
+    Ok(out)
+}
+
+/// Face `f`'s surface without the strip between its end along `along` nearer `knot` and
+/// `knot` itself, one of its interior knots; its parameterization, definition and owner stay.
+/// Nothing where `knot` is not inside the surface.
+///
+/// # Errors
+///
+/// Those of the surface's domain and its split.
+fn end_at_crease(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    along: SurfParamType,
+    knot: f64,
+) -> Result<()> {
+    let surface = crate::topology::face::p2::surface(b, f)?
+        .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let (lo, hi) = if along == SurfParamType::U {
+        (domain.min().x, domain.max().x)
+    } else {
+        (domain.min().y, domain.max().y)
+    };
+    if !(lo < knot && knot < hi) {
+        return Ok(());
+    }
+    let (owner, zone) = (surface.owner(), surface.owner_zone_tol_3d());
+    let (below, above) = surface.split_at(k, knot, along)?;
+    let mut kept = if knot - lo < hi - knot { above } else { below };
+    kept.set_owner(owner);
+    kept.set_owner_zone_tol_3d(zone);
+    b.face_mut(f)?.surface = Some(kept);
+    Ok(())
 }
 
 /// The edges of face `f`, in the face's order (`SmFace::GetEdges`).
