@@ -36,6 +36,16 @@ impl Param {
     }
 }
 
+/// A face-derived profile stored inside its consuming feature instead of as a separate timeline
+/// sketch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct InlineSketch {
+    pub plane: PlaneRef,
+    pub sketch: Sketch,
+    pub faces: Vec<Position>,
+    pub body: BodyName,
+}
+
 /// Where a sketch lies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -564,10 +574,13 @@ pub enum FeatureKind {
         sketch: Sketch,
     },
     Extrude {
-        /// Feature id of the sketch.
+        /// Feature id of the source sketch, or this feature for an inline face profile.
         sketch: SketchId,
+        /// A face-derived profile held by this Extrude instead of a separate Sketch feature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_sketch: Option<Box<InlineSketch>>,
         // A thin extrude follows curves; its profiles are not used.
-        #[walk(profiles_of = sketch, when = thin.is_none())]
+        #[walk(profiles_of = sketch, when = thin.is_none() && inline_sketch.is_none())]
         profiles: ProfileSel,
         extent: Extent,
         #[serde(default)]
@@ -1089,7 +1102,16 @@ pub enum FeatureKind {
         #[walk(length = "Distance")]
         distance: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bend radius")]
+        radius: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
+        /// center | side1 | side2 (where the contour lies across the sheet thickness).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<String>,
+        /// Apply the contour distance on both sides of the sketch plane (twice the total width).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        symmetric: bool,
         /// Material on the other side of the chain.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -3407,11 +3429,12 @@ impl Document {
         let id = f.id;
         let insertion_group = self.marker.and_then(|marker| self.timeline_group_at_insertion(marker));
         match self.marker {
-            Some(m) if m < self.features.len() => {
-                self.features.insert(m, f);
-                self.marker = Some(m + 1);
+            Some(marker) => {
+                let position = marker.min(self.features.len());
+                self.features.insert(position, f);
+                self.marker = Some(position + 1);
             }
-            _ => self.features.push(f),
+            None => self.features.push(f),
         }
         if let Some(group_id) = insertion_group {
             let positions: std::collections::BTreeMap<u64, usize> =
@@ -3720,6 +3743,7 @@ impl Document {
     pub fn sketch(&self, id: u64) -> Result<&Sketch> {
         match self.feature(id).map(|f| &f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
+            Some(FeatureKind::Extrude { inline_sketch: Some(inline), .. }) => Ok(&inline.sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
             None => Err(DocError::Unknown(format!("sketch {id}"))),
         }

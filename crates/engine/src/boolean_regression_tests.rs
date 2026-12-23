@@ -850,7 +850,7 @@ fn coplanar_body_faces_extrude_together_and_replay_their_links() {
     s.execute("solid.extrude", &json!({"distance":6,"operation":"join"})).unwrap();
     let (features, undo) = (s.doc.features.len(), s.undo.len());
     s.execute("solid.extrude", &json!({"faces":faces,"distance":-7,"operation":"cut"})).unwrap();
-    assert_eq!(s.doc.features.len(), features + 2, "one linked sketch and one extrusion");
+    assert_eq!(s.doc.features.len(), features + 1, "one extrusion carrying its own face profile");
     assert_eq!(s.undo.len(), undo + 1);
     let actual = volume(&s, "Plate");
     let state = s.model.state();

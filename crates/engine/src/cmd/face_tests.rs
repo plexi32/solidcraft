@@ -32,16 +32,19 @@ fn generated_face_profiles_keep_exact_links_live_after_edit_and_reopen() {
             run(&mut s, "sketch.finish", json!({}));
             run(&mut s, "solid.extrude", json!({"through_all":true,"operation":"cut"}));
         }
+        let feature_count = s.doc.features.len();
         let result = run(&mut s, "solid.extrude", json!({"face":[5,5,20],"distance":10,"operation":"new","name":"Pad"}));
-        let pad = s.doc.feature(result["feature"].as_u64().unwrap()).unwrap();
-        let FeatureKind::Extrude { sketch, .. } = pad.kind else { panic!("extrude") };
-        let generated = s.doc.feature(sketch.0).unwrap();
-        let FeatureKind::Sketch { plane, sketch: profile } = &generated.kind else { panic!("sketch") };
-        let PlaneRef::Face { anchor: Some(anchor), .. } = plane else { panic!("the original Box cap remains exact after a hole cut") };
+        let pad_id = result["feature"].as_u64().unwrap();
+        let pad = s.doc.feature(pad_id).unwrap();
+        let FeatureKind::Extrude { sketch, inline_sketch: Some(profile), .. } = &pad.kind else { panic!("inline face extrude") };
+        let inline_sketch_id = sketch.0;
+        assert_eq!(s.doc.features.len(), feature_count + 1, "a face extrude adds no Sketch feature");
+        assert_eq!(sketch.0, pad_id, "the computed profile belongs to its Extrude");
+        let PlaneRef::Face { anchor: Some(anchor), .. } = &profile.plane else { panic!("the original Box cap remains exact after a hole cut") };
         assert_eq!(anchor.target.origin_feature, base);
         assert!(matches!(anchor.target.certificate, Some(solidcraft_doc::config::FaceCertificate::Box { axis: 2, high: true })));
-        assert!(!profile.links.is_empty());
-        assert!(profile.links.iter().all(|link| link.auto_face && !link.lost));
+        assert!(!profile.sketch.links.is_empty());
+        assert!(profile.sketch.links.iter().all(|link| link.auto_face && !link.lost));
         let area = 1200.0 - if hole { 25.0 * PI } else { 0.0 };
         check(&mut s, area * 30.0, hole, 30.0);
         run(&mut s, "timeline.edit", json!({"feature":"Base","set":{"height":"25","length":"50"}}));
@@ -50,8 +53,8 @@ fn generated_face_profiles_keep_exact_links_live_after_edit_and_reopen() {
         let edited = s.model.state();
         assert!(edited.bodies.iter().any(|body| body.body.contains(Vec3::new(49.0, 5.0, 34.0))));
         assert!(!edited.bodies.iter().any(|body| body.body.contains(Vec3::new(51.0, 5.0, 34.0))));
-        assert!(edited.sketch(sketch.0).unwrap().sketch.links.iter().all(|link| link.auto_face && !link.lost));
-        let solved = edited.sketch(sketch.0).unwrap().plane;
+        assert!(edited.sketch(inline_sketch_id).unwrap().sketch.links.iter().all(|link| link.auto_face && !link.lost));
+        let solved = edited.sketch(inline_sketch_id).unwrap().plane;
         assert!((solved.origin.z - 25.0).abs() < 1e-6);
         let before = s.model.state();
         let before_volume: f64 = before.bodies.iter().map(|body| solidcraft_kernel::measure(&body.body).unwrap().volume).sum();

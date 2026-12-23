@@ -95,6 +95,25 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
 }
 
 #[test]
+fn circle_to_line_measurement_names_the_line_and_centre() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,0],[30,0]]})).unwrap();
+    h.app.session.selection = ["c1", "l1"].into_iter().map(|id| Sel::SketchCurve { id: id.into(), sketch: None }).collect();
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+
+    let texts = painted_text(&mut h);
+    assert!(result(&h).get("center_distance").is_some(), "the circle-to-line centre distance is available");
+    assert!(texts.iter().any(|text| text.contains("Line to centre")), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("Centre to centre")), "{texts:?}");
+}
+
+#[test]
 fn measurement_axis_distances_show_absolute_world_components_in_every_view() {
     for reverse in [false, true] {
         let (a, b) = ([0., 0., 0.], [-3., 4., -12.]);

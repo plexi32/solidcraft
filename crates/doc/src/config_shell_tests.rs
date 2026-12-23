@@ -120,6 +120,7 @@ fn shell_planar_anchor_rebuild_cold_geometry_and_missing_source_errors() {
             FeatureKind::Extrude {
                 thin: None,
                 sketch: crate::SketchId(sk),
+                inline_sketch: None,
                 profiles: crate::ProfileSel::All,
                 extent: serde_json::from_value(json!({"distance":"2"})).unwrap(),
                 operation: crate::Operation::NewBody,
@@ -286,6 +287,7 @@ fn saved_former_strip_projection_reports_lost_without_expanding_healthy_material
             FeatureKind::Extrude {
                 thin: None,
                 sketch: crate::SketchId(sk),
+                inline_sketch: None,
                 profiles: crate::ProfileSel::All,
                 extent: serde_json::from_value(json!({"distance":"1"})).unwrap(),
                 operation: crate::Operation::NewBody,
@@ -436,6 +438,7 @@ fn saved_curved_strip_projection_is_lost_after_exact_wall_coalescence() {
             FeatureKind::Extrude {
                 thin: None,
                 sketch: crate::SketchId(sk),
+                inline_sketch: None,
                 profiles: crate::ProfileSel::All,
                 extent: serde_json::from_value(json!({"distance":"1"})).unwrap(),
                 operation: crate::Operation::NewBody,
@@ -561,6 +564,7 @@ fn saved_stepped_tab_cut_piece_projection_is_lost_without_expanding_material() {
             FeatureKind::Extrude {
                 thin: None,
                 sketch: crate::SketchId(sk),
+                inline_sketch: None,
                 profiles: crate::ProfileSel::All,
                 extent: serde_json::from_value(json!({"distance":"1"})).unwrap(),
                 operation: crate::Operation::NewBody,

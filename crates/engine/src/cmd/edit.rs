@@ -1460,6 +1460,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if made == s.doc.next_id && trial.doc.next_id == made.saturating_add(1) {
         trial.doc_mut().next_id = s.doc.next_id;
     }
+    // A face extrude's profile is solved under its own id, which the swap keeps.
+    if let FeatureKind::Extrude { sketch, inline_sketch: Some(_), .. } = &mut new.kind {
+        *sketch = solidcraft_doc::SketchId(id);
+    }
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
         slot.kind = new.kind;

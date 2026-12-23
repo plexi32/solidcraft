@@ -246,7 +246,33 @@ fn tab_in_the_box_goes_to_the_next_axis() {
     assert!((b.min.y - 12.0).abs() < 1e-6 && b.min.x.abs() < 1e-6, "moved along Y: {b:?}");
 }
 
-fn component_selection_fixture() -> crate::scenario::Harness {
+/// After a body is picked in the view (the form's X Distance has the keyboard), dragging the Y
+/// arrow and typing straight away edits Y, not X: the release does not hand the keyboard back to
+/// the form's first field.
+#[test]
+fn typing_after_an_arrow_drag_edits_the_dragged_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.start("solid.move");
+    h.frames(2);
+    let top = h.at(&json!({"world": [10, 10, 20]})).unwrap();
+    h.step(&json!({"click": top})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.body_names(), ["Body1"]);
+    let start = h.at(&json!({"handle": "move_y"})).unwrap();
+    let end = h.at(&json!({"world": [10, 30, 10]})).unwrap();
+    h.step(&json!({"drag": [start, end], "steps": 12})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_mut().and_then(|d| d.primary()).map(|p| p.0), Some("Y"));
+    h.step(&json!({"text": "12"})).unwrap();
+    h.frames(1);
+    let Some(Kind::Move { x, y, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not a move") };
+    assert_eq!((x.as_str(), y.as_str()), ("0 mm", "12"), "typing edits Y");
+}
+
+fn component_selection_fixture()-> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     for (command, params) in [
         ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-30, 0, 0], "body_name": "Outside"})),

@@ -1621,6 +1621,7 @@ mod tests {
                 FeatureKind::Extrude {
                     thin: None,
                     sketch: crate::SketchId(sketch),
+                    inline_sketch: None,
                     profiles: ProfileSel::All,
                     extent: Extent {
                         convention: crate::ExtrudeConvention::LegacyPerSide,

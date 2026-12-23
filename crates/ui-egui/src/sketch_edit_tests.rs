@@ -57,6 +57,8 @@ fn editing_twice_does_not_nest() {
 #[test]
 fn editing_another_sketch_switches_cleanly() {
     let mut app = sample_app();
+    app.preferences.look_at_anim = false;
+    let camera = app.cam;
     let marker = app.session.doc.marker;
     let ids: Vec<u64> = app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
     app.edit_sketch(ids[0]);
@@ -65,6 +67,7 @@ fn editing_another_sketch_switches_cleanly() {
     app.finish_sketch();
     assert_eq!(app.session.active_sketch, None);
     assert_eq!(app.session.doc.marker, marker);
+    assert_eq!(app.cam, camera, "switching sketches keeps the view from before the first sketch");
 }
 
 #[test]
@@ -83,8 +86,8 @@ fn toolbar_finish_and_other_feature_edit_leave_the_sketch() {
     assert_eq!(app.session.active_sketch, None);
 }
 
-/// Leaving a sketch any way leaves the camera exactly where it is; entering still faces the plane.
-mod exit_keeps_view {
+/// Leaving a sketch restores the camera from before the view turned to face its plane.
+mod exit_restores_view {
     use crate::scenario::Harness;
     use serde_json::json;
     use solidcraft_engine::render::Camera;
@@ -92,8 +95,10 @@ mod exit_keeps_view {
     /// Start a sketch on XY from the iso view, then orbit and pan into a 3D view of the user's own.
     fn sketching_in_3d() -> (Harness, Camera) {
         let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
         h.call("ui.view", json!({"view": "iso"}));
         h.frames(3);
+        let camera_before_sketch = h.app.cam;
         h.step(&json!({"start": "sketch.create"})).unwrap();
         h.step(&json!({"click": {"plane": "XY"}})).unwrap();
         h.settle();
@@ -101,12 +106,11 @@ mod exit_keeps_view {
         h.app.cam.orbit(60.0, -40.0);
         h.app.cam.pan(25.0, 15.0, 800.0);
         h.app.cam_anim = None;
-        let cam = h.app.cam;
-        (h, cam)
+        (h, camera_before_sketch)
     }
 
     #[test]
-    fn finish_keeps_the_camera() {
+    fn finish_restores_the_view_before_sketching() {
         let (mut h, cam) = sketching_in_3d();
         h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
         h.app.finish_sketch();
@@ -116,7 +120,7 @@ mod exit_keeps_view {
     }
 
     #[test]
-    fn double_escape_keeps_the_camera_with_or_without_geometry() {
+    fn double_escape_restores_the_view_with_or_without_geometry() {
         for line in [true, false] {
             let (mut h, cam) = sketching_in_3d();
             if line {
@@ -148,17 +152,15 @@ mod exit_keeps_view {
     }
 
     #[test]
-    fn editing_a_sketch_faces_it_and_finishing_leaves_the_view() {
+    fn editing_a_sketch_faces_it_and_finish_restores_the_previous_view() {
         let mut app = crate::test_support::sample_app();
+        app.preferences.look_at_anim = false;
         let id = super::first_sketch(&app);
         let before = app.cam;
         app.edit_sketch(id);
-        assert!(app.cam_anim.is_some_and(|a| a.to != before), "entering turns the view to face the sketch");
-        app.cam_anim = None;
-        app.cam.orbit(30.0, 20.0);
-        let cam = app.cam;
+        assert_ne!(app.cam, before, "entering turns the view to face the sketch");
         app.finish_sketch();
-        assert_eq!(app.cam, cam);
+        assert_eq!(app.cam, before);
         assert!(app.cam_anim.is_none(), "no animation back");
     }
 }

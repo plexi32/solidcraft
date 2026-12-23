@@ -18,6 +18,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::SaveMesh(_) => Some("file.save_mesh"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::Sketch => Some("sketch.create"),
+        Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
         Kind::Text(_) => Some("sketch.edit_text"),
         Kind::TextMove(_) => Some("sketch.move"),
@@ -208,6 +209,18 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                     d.extra.insert("fixed_plane".into(), json!(true));
                 }
             }
+        }
+        Kind::SketchIntersect { bodies, projection_link } => {
+            let mut selected = if *bodies { 1 } else { 0 };
+            let changed = ui_kit::row(ui, tr("ui.sketch_intersect_selection_filter"), |ui| {
+                ui_kit::segmented(ui, &mut selected, &[tr("Faces"), tr("Bodies")], Default::default())
+            });
+            if changed && let Some(input) = d.inputs.first_mut() {
+                *bodies = selected == 1;
+                input.accept = if *bodies { BODIES } else { FACES };
+                input.items.clear();
+            }
+            ui_kit::row(ui, tr("ui.sketch_intersect_projection_link"), |ui| ui_kit::checkbox(ui, "", projection_link));
         }
         Kind::SketchModify(k) => enter |= crate::sketch_modify_ui::rows(ui, k, &app.session.doc),
         Kind::Text(k) => enter |= crate::sketch_text::rows(ui, k, &mut d.inputs, &mut d.active),
@@ -853,6 +866,18 @@ fn fmt_mm(app: &SolveApp, v: &Value) -> String {
     v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default()
 }
 
+fn is_circle_line_pair(r: &Value) -> bool {
+    let Some(items) = r.get("items").and_then(Value::as_array) else {
+        return false;
+    };
+    let [a, b] = items.as_slice() else {
+        return false;
+    };
+    let is_circle = |item: &Value| item.get("round").and_then(Value::as_str) == Some("circle");
+    let is_line = |item: &Value| matches!(item.get("type").and_then(Value::as_str), Some("edge" | "sketch_curve")) && item.get("round").is_none();
+    (is_circle(a) && is_line(b)) || (is_circle(b) && is_line(a))
+}
+
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items.
 fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut Option<Shown>) {
@@ -909,11 +934,12 @@ fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: Option<&Value>, show: &mut
     if let Some((now, d, a, b)) = shown_distance(r, *show) {
         if r.get("center_distance").is_some() {
             // Centre, min and max all listed; the chosen one is drawn and broken into ΔX/Y/Z.
+            let centre_label = if is_circle_line_pair(r) { crate::i18n::tr("measure.line_to_centre") } else { tr("Centre to centre") };
             for (which, label, key) in
-                [(Shown::Centre, "Centre to centre", "center_distance"), (Shown::Min, "Min", "distance_mm"), (Shown::Max, "Max", "max")]
+                [(Shown::Centre, centre_label, "center_distance"), (Shown::Min, tr("Min"), "distance_mm"), (Shown::Max, tr("Max"), "max")]
             {
                 let Some(v) = r.get(key).filter(|v| v.is_number()) else { continue };
-                if ui_kit::list_picker(ui, key, &format!("{}  {}", tr(label), mm(v)), now == which).clicked() {
+                if ui_kit::list_picker(ui, key, &format!("{}  {}", label, mm(v)), now == which).clicked() {
                     *show = Some(which);
                 }
             }

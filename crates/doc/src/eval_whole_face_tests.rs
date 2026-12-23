@@ -34,6 +34,7 @@ fn extrude(doc: &mut Document, sketch: u64, extent: serde_json::Value, operation
     let kind = FeatureKind::Extrude {
         thin: None,
         sketch: SketchId(sketch),
+        inline_sketch: None,
         profiles: ProfileSel::All,
         extent: serde_json::from_value(extent).unwrap(),
         operation,

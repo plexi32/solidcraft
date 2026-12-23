@@ -408,6 +408,8 @@ pub struct SolveApp {
     /// The history marker before Edit Sketch rolled the timeline to the sketch; Finish Sketch
     /// restores it.
     pub pre_sketch_marker: Option<Option<usize>>,
+    /// The camera before entering the active sketch; restored when leaving it.
+    pre_sketch_camera: Option<Camera>,
     pub services: Services,
     file_picker: Option<file_picker::Pending>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
@@ -416,6 +418,9 @@ pub struct SolveApp {
     pub render_workspace: render_workspace::State,
     pub tool: Option<tools::Tool>,
     pub dialog: Option<dialogs::Dialog>,
+    /// Each command dialog's options and values as last applied, offered again when it reopens
+    /// (this session only).
+    pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// The Change Parameters window, when open.
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
@@ -603,6 +608,7 @@ impl SolveApp {
             cam_anim: None,
             now: 0.0,
             pre_sketch_marker: None,
+            pre_sketch_camera: None,
             services,
             file_picker: None,
             saving: None,
@@ -610,6 +616,7 @@ impl SolveApp {
             render_workspace,
             tool: None,
             dialog: None,
+            remembered_commands: Vec::new(),
             params: None,
             design_properties: None,
             bom: None,
@@ -1388,6 +1395,7 @@ impl SolveApp {
             return;
         }
         let Some(idx) = self.session.doc.feature_index(id) else { return };
+        let previous_camera = self.session.active_sketch.and(self.pre_sketch_camera);
         let marker = self.finish_sketch_for_edit();
         self.tool = None;
         self.dialog = None;
@@ -1399,6 +1407,7 @@ impl SolveApp {
             return;
         }
         self.pre_sketch_marker = (rolled || marker != self.session.doc.marker).then_some(marker);
+        self.pre_sketch_camera = previous_camera.or(Some(self.cam));
         dialogs::look_at_sketch(self);
     }
 
@@ -1412,8 +1421,8 @@ impl SolveApp {
         marker
     }
 
-    /// Finish the active sketch: stop editing and restore the history marker Edit Sketch moved.
-    /// The camera stays where it is, however the sketch is left.
+    /// Finish the active sketch: stop editing and restore the history marker and camera from
+    /// before Edit Sketch opened it.
     pub fn finish_sketch(&mut self) {
         self.leave_sketch("sketch.finish");
     }
@@ -1436,6 +1445,17 @@ impl SolveApp {
         }
         if let Some(marker) = self.pre_sketch_marker.take() {
             self.restore_marker(marker);
+        }
+        if self.session.active_sketch.is_none()
+            && let Some(camera) = self.pre_sketch_camera.take()
+        {
+            self.animate_to(camera);
+        }
+    }
+
+    pub(crate) fn remember_sketch_camera(&mut self) {
+        if self.pre_sketch_camera.is_none() {
+            self.pre_sketch_camera = Some(self.cam);
         }
     }
 

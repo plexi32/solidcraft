@@ -31,6 +31,7 @@ fn plate_doc() -> (Document, u64) {
         FeatureKind::Extrude {
             thin: None,
             sketch: crate::SketchId(s),
+            inline_sketch: None,
             profiles: ProfileSel::All,
             extent: Extent {
                 convention: crate::ExtrudeConvention::LegacyPerSide,
@@ -272,6 +273,7 @@ fn box_fillet_cut_timeline() {
         FeatureKind::Extrude {
             thin: None,
             sketch: crate::SketchId(s2),
+            inline_sketch: None,
             profiles: ProfileSel::Points { points: vec![Vec2::new(20.0, 15.0)] },
             extent: Extent {
                 convention: crate::ExtrudeConvention::LegacyPerSide,

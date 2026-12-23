@@ -329,7 +329,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragging |= rotation.is_some_and(|(_, changed)| changed);
-        let at = triad.map(|t| t.center).or_else(|| anchor(app, &d).map(|(base, _)| base));
+        // The press on a handle asked for the keyboard back once the pointer is idle, and that
+        // goes to the value field focused before it (X Distance after a pick). The box below
+        // takes the keyboard for the dragged value instead, so typing edits that axis.
+        if dragging {
+            d.restore_value_focus = false;
+        }
+        let at =triad.map(|t| t.center).or_else(|| anchor(app, &d).map(|(base, _)| base));
         // Tab and Shift+Tab in the box show the next or previous value (Y after X; #4776),
         // keeping the keyboard in the box.
         // egui moves the keyboard on with Tab before this runs: the box had it last frame.

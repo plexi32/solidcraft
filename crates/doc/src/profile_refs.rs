@@ -444,6 +444,7 @@ mod tests {
                 crate::FeatureKind::Extrude {
                     thin: None,
                     sketch: crate::SketchId(feature),
+                    inline_sketch: None,
                     profiles: selection.clone(),
                     extent: crate::Extent {
                         convention: crate::ExtrudeConvention::LegacyPerSide,
@@ -626,6 +627,7 @@ mod tests {
                 crate::FeatureKind::Extrude {
                     thin: None,
                     sketch: crate::SketchId(feature),
+                    inline_sketch: None,
                     profiles: selection.clone(),
                     extent: crate::Extent {
                         convention: crate::ExtrudeConvention::LegacyPerSide,

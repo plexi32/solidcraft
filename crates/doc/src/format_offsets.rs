@@ -455,6 +455,7 @@ mod tests {
                     FeatureKind::Extrude {
                         thin: None,
                         sketch: crate::SketchId(if missing_sketch { 999_999 } else { id }),
+                        inline_sketch: None,
                         profiles: ProfileSel::OffsetBoundaries { associations: vec!["deleted-o1".into()] },
                         extent: crate::Extent {
                             convention: crate::ExtrudeConvention::LegacyPerSide,

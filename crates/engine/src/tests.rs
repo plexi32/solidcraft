@@ -4364,11 +4364,13 @@ fn creating_a_component_recomputes_nothing() {
     run(&mut s, "solid.extrude", json!({"sketch": "Pad sketch", "distance": 5, "operation": "join", "targets": ["Plate"]}));
     run(&mut s, "solid.box", json!({"length": 5, "width": 100, "height": 12, "corner": [199, 0, -1], "operation": "cut", "targets": ["Plate"]}));
     run(&mut s, "solid.extrude", json!({"face": [240, 40, 10], "distance": 1, "operation": "join", "name": "Face layer"}));
-    let legacy_face = s
-        .doc
-        .features
-        .iter()
-        .any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { anchor: None, .. }, .. }));
+    let legacy_face = s.doc.features.iter().any(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Extrude { inline_sketch: Some(inline), .. } => {
+            matches!(inline.plane, solidcraft_doc::PlaneRef::Face { anchor: None, .. })
+        }
+        solidcraft_doc::FeatureKind::Sketch { plane, .. } => matches!(plane, solidcraft_doc::PlaneRef::Face { anchor: None, .. }),
+        _ => false,
+    });
     assert!(legacy_face, "the face extrude's sketch is on a legacy face plane");
     for name in ["First", "Second"] {
         run(&mut s, "component.create", json!({"name": name}));

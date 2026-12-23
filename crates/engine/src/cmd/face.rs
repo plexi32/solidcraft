@@ -418,6 +418,49 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     Ok((sid, plane.to_local(author_inside), body))
 }
 
+/// Capture the face boundary sketch as data on its consuming feature, not as a separate feature.
+pub(super) fn inline_sketch_of_face(
+    s: &mut Session,
+    point: Vec3,
+    cmd: &str,
+    face_body: Option<&str>,
+) -> Result<(solidcraft_doc::InlineSketch, Vec2, String)> {
+    let (id, inside, body) = sketch_of_face(s, point, cmd, face_body)?;
+    let profile = inline_sketch_data(s, id, &[point], &body, cmd)?;
+    Ok((profile, inside, body))
+}
+
+/// Coplanar faces share one inline profile sketch and one Extrude feature.
+pub(super) fn inline_sketch_of_faces(
+    s: &mut Session,
+    points: &[Vec3],
+    cmd: &str,
+    face_body: Option<&str>,
+) -> Result<(solidcraft_doc::InlineSketch, Vec<Vec2>, String)> {
+    let (id, inside, body) = sketch_of_faces(s, points, cmd, face_body)?;
+    let profile = inline_sketch_data(s, id, points, &body, cmd)?;
+    Ok((profile, inside, body))
+}
+
+fn inline_sketch_data(s: &mut Session, id: u64, faces: &[Vec3], body: &str, cmd: &str) -> Result<solidcraft_doc::InlineSketch> {
+    let profile = match s.doc.feature(id).map(|feature| &feature.kind) {
+        Some(solidcraft_doc::FeatureKind::Sketch { plane, sketch }) => solidcraft_doc::InlineSketch {
+            plane: plane.clone(),
+            sketch: sketch.clone(),
+            faces: faces.iter().copied().map(solidcraft_doc::Position).collect(),
+            body: solidcraft_doc::BodyName(body.to_string()),
+        },
+        _ => return Err(bad(cmd, "the generated face profile sketch is missing")),
+    };
+    let entry = s.sketch_entry.clone().filter(|entry| entry.sketch == id).ok_or_else(|| bad(cmd, "the generated face profile cannot be restored"))?;
+    s.doc = entry.doc;
+    s.active_sketch = None;
+    s.sketch_entry = None;
+    s.revision += 1;
+    s.refresh();
+    Ok(profile)
+}
+
 #[cfg(test)]
 #[path = "face_tests.rs"]
 mod tests;

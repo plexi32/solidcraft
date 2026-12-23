@@ -140,6 +140,10 @@ crate::dialog_descriptor::dialog_descriptors! {
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
+            SketchIntersect {
+                bodies: bool,
+                projection_link: bool,
+            },
             Extrude {
                 distance: String,
                 direction: usize,
@@ -682,6 +686,13 @@ impl Dialog {
         let has_bodies = !s.world_state().bodies.is_empty();
         let mut d = match id {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
+            "sketch.intersect" => {
+                let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                Dialog::new(
+                    Kind::SketchIntersect { bodies, projection_link: true },
+                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { FACES }, true)],
+                )
+            }
             "solid.extrude" => Dialog::new(
                 Kind::Extrude {
                     distance: length_default(s, "10"),
@@ -886,6 +897,7 @@ impl Dialog {
                 Dialog::new(kind, inputs)
             }
         };
+        recall(app, &mut d);
         // Patterns of features picked in the timeline: the objects are features.
         if is_pattern(&d.kind)
             && s.selection.iter().any(|x| matches!(x, Sel::Feature { .. }))
@@ -1828,6 +1840,7 @@ fn publish_check(ui: &egui::Ui, response: &egui::Response, selected: bool) {
 fn title(k: &Kind) -> &'static str {
     match k {
         Kind::Sketch => "CREATE SKETCH",
+        Kind::SketchIntersect { .. } => "INTERSECT",
         Kind::Extrude { .. } => "EXTRUDE",
         Kind::Revolve { .. } => "REVOLVE",
         Kind::Fillet { chamfer: false, .. } => "FILLET",
@@ -2792,6 +2805,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         plane["fixed"] = json!(true);
         match app.run("sketch.create", json!({"plane":plane})) {
             Ok(_) => {
+                app.remember_sketch_camera();
                 look_at_sketch(app);
                 cancel = true;
                 then_start = d.then_start;
@@ -2870,6 +2884,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.repeat_after_apply = false;
         let _ = app.session.execute("select.clear", &json!({}));
     }
+    if applied && d.editing.is_none() {
+        remember(app, &d);
+    }
     // Cancel while computing: the result goes (its worker runs on to its end).
     if cancel && !applied {
         app.applying = None;
@@ -2900,6 +2917,161 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The shortcut that asked for this sketch starts its tool in it.
     if let Some(id) = then_start {
         app.start(id);
+    }
+}
+
+/// The values retained after a command succeeds; selection-dependent values are refreshed.
+#[derive(Clone, Debug)]
+pub(crate) struct RememberedCommand {
+    kind: Kind,
+    extra: serde_json::Map<String, Value>,
+}
+
+/// Whether two dialog kinds are the same command (a chamfer is not a fillet).
+fn same_command(a: &Kind, b: &Kind) -> bool {
+    let Some(command) = dense::command(a) else { return false };
+    dense::command(b) == Some(command)
+}
+
+/// Dialog values that are safe to reuse; picks and document-specific editors are excluded.
+fn rememberable(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::SketchIntersect { .. }
+            | Kind::Mirror
+            | Kind::Extrude { .. }
+            | Kind::Revolve { .. }
+            | Kind::Fillet { .. }
+            | Kind::PatternRect { .. }
+            | Kind::PatternCirc { .. }
+            | Kind::Loft { .. }
+            | Kind::Sweep { .. }
+            | Kind::MeshConvert { .. }
+            | Kind::Construct { .. }
+            | Kind::PathPlane { .. }
+            | Kind::Rib { .. }
+            | Kind::Thread { .. }
+            | Kind::BoundaryFill { .. }
+            | Kind::Align { .. }
+            | Kind::PathPattern { .. }
+            | Kind::Section { .. }
+            | Kind::Move { .. }
+            | Kind::Hole { .. }
+            | Kind::Primitive { .. }
+            | Kind::Combine { .. }
+            | Kind::Shell { .. }
+            | Kind::Draft { .. }
+            | Kind::OffsetPlane { .. }
+            | Kind::AnglePlane { .. }
+            | Kind::Scale { .. }
+            | Kind::OffsetFaces { .. }
+            | Kind::Stock { .. }
+            | Kind::Pipe { .. }
+            | Kind::Emboss { .. }
+            | Kind::ViewDxf { .. }
+            | Kind::SketchModify(_)
+            | Kind::Sheet(
+                crate::dialogs_sheet::Sm::Perforate { .. }
+                    | crate::dialogs_sheet::Sm::Hem { .. }
+                    | crate::dialogs_sheet::Sm::Fold { .. }
+                    | crate::dialogs_sheet::Sm::Path { .. }
+                    | crate::dialogs_sheet::Sm::Flange { .. }
+                    | crate::dialogs_sheet::Sm::Unfold { .. },
+            )
+            | Kind::Surface(_)
+            | Kind::Plastic(
+                crate::dialogs_plastic::Pl::Boss { .. }
+                    | crate::dialogs_plastic::Pl::Lip { .. }
+                    | crate::dialogs_plastic::Pl::Rest { .. }
+                    | crate::dialogs_plastic::Pl::SnapFit { .. },
+            )
+            | Kind::Frame(_)
+    )
+}
+
+fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
+    match dense::command(kind) {
+        Some("solid.extrude") => &["convention"],
+        Some("solid.revolve") => &["angle2", "direction"],
+        Some("solid.shell") => &["direction", "tangent_chain"],
+        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
+        Some("solid.mirror") => &["combine"],
+        Some("solid.pattern.rectangular") => &["alignment", "reversed", "alignment2", "reversed2"],
+        Some("solid.pattern.circular") => &["alignment", "reversed"],
+        Some("solid.hole") => &["all_points", "flip"],
+        Some("solid.align") => &["from_snap", "to_snap"],
+        Some("solid.boundary_fill") => &["remove_tools"],
+        Some("solid.thread") => &["modeled"],
+        Some("solid.move") => &["copy"],
+        Some("solid.coil") => &["section", "section_position", "start_angle", "clockwise"],
+        _ => &[],
+    }
+}
+
+/// Keep the options and values of an applied dialog for the next one of the same command.
+fn remember(app: &mut SolveApp, dialog: &Dialog) {
+    let kind = &dialog.kind;
+    if !rememberable(kind) {
+        return;
+    }
+    let Some(command) = dense::command(kind) else { return };
+    let extra =
+        remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
+    app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
+    app.remembered_commands.push(RememberedCommand { kind: kind.clone(), extra });
+}
+
+/// A new dialog starts from what the last one of its command applied. What belongs to the picks
+/// (a revolve's axis, a To Object offset, the extrude's smart direction) starts fresh.
+fn recall(app: &SolveApp, dialog: &mut Dialog) {
+    let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
+    let mut next = last.kind.clone();
+    match (&mut next, &dialog.kind) {
+        (Kind::SketchIntersect { bodies, .. }, Kind::SketchIntersect { bodies: fresh, .. }) => *bodies = *fresh,
+        (Kind::Extrude { smart, to_offset, .. }, Kind::Extrude { smart: fresh, to_offset: fresh_offset, .. }) => {
+            *smart = fresh.clone();
+            *to_offset = fresh_offset.clone();
+        }
+        (Kind::Revolve { axis, .. }, Kind::Revolve { axis: fresh, .. }) => *axis = fresh.clone(),
+        (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
+        (Kind::Thread { suggested, of, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, .. }) => {
+            *suggested = fresh_suggested.clone();
+            *of = fresh_of.clone();
+        }
+        (Kind::BoundaryFill { cells, of, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, .. }) => {
+            *cells = fresh_cells.clone();
+            *of = fresh_of.clone();
+        }
+        (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
+        (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        (Kind::Sweep { opts, .. }, Kind::Sweep { opts: fresh, .. }) => opts.direction = fresh.direction,
+        (
+            Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis: fresh, .. }),
+        ) => *axis = fresh.clone(),
+        (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
+            opts.direction = fresh.direction;
+        }
+        (
+            Kind::Surface(crate::dialogs_surface::Surf::Trim { direction, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Trim { direction: fresh, .. }),
+        ) => *direction = *fresh,
+        (Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, .. }), Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, .. })) => {
+            *own = fresh.clone();
+        }
+        (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
+            *hook = *fresh;
+        }
+        (Kind::Frame(previous), Kind::Frame(fresh)) => previous.whole = fresh.whole,
+        _ => {}
+    }
+    dialog.kind = next;
+    for key in remembered_extra_keys(&dialog.kind) {
+        if let Some(value) = last.extra.get(*key) {
+            dialog.extra.insert((*key).to_string(), value.clone());
+        } else {
+            dialog.extra.remove(*key);
+        }
     }
 }
 
@@ -3155,6 +3327,7 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
         params["flip"] = json!(flip);
     }
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
+    app.remember_sketch_camera();
     look_at_sketch(app);
     // On a face: look at the picked point, not the plane's origin (a corner of the face),
     // which left the face filling the view off-centre like a big square.
@@ -3449,6 +3622,18 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
     }
     let (cmd, params): (&str, Value) = match &d.kind {
         Kind::ChatContext => return Err("the chat takes these picks; nothing runs".into()),
+        Kind::SketchIntersect { projection_link, .. } => {
+            need(0, "faces or bodies")?;
+            let refs = sels(d, 0)
+                .iter()
+                .map(|sel| match sel {
+                    Sel::Body { name } => Ok(json!({"body": name})),
+                    Sel::Face { body, point, .. } => Ok(json!({"face": [point.x, point.y, point.z], "body": body})),
+                    _ => Err("select faces or bodies".to_string()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ("sketch.intersect", json!({"refs": refs, "projection_link": projection_link}))
+        }
         Kind::Extrude {
             distance,
             direction,
@@ -3465,7 +3650,12 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             wall2,
             ..
         } => {
-            need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
+            let inline_edit = !*thin
+                && d.editing
+                    .is_some_and(|(id, _)| matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Extrude { inline_sketch: Some(_), .. })));
+            if !inline_edit {
+                need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
+            }
             let mut common = json!({"distance": distance, "direction": DIRS.get(*direction).copied().unwrap_or("positive"), "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let tapered = s.doc.eval(taper, ValueKind::Angle).map(|v| v.abs() > 1e-12).unwrap_or(!taper.trim().is_empty());
             if two_sided(*direction) {
@@ -3494,6 +3684,19 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 }
                 p
             };
+            if let Some((id, _)) = d.editing
+                && let Some(FeatureKind::Extrude { inline_sketch: Some(inline), .. }) = s.doc.feature(id).map(|feature| &feature.kind)
+                && !*thin
+            {
+                let mut params = with(json!({}));
+                if inline.faces.len() == 1 {
+                    params["face"] = pt(inline.faces[0].0);
+                } else {
+                    params["faces"] = json!(inline.faces.iter().map(|face| pt(face.0)).collect::<Vec<_>>());
+                }
+                params["face_body"] = json!(inline.body.0);
+                return Ok(vec![("solid.extrude".to_string(), params)]);
+            }
             if *thin {
                 // The picked curves, and the outlines (outer and holes) of picked profiles.
                 let st = s.world_state();
@@ -4693,7 +4896,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     let st = s.world_state();
     let start = |cmd: &str| Dialog::for_command(app, cmd);
     let mut d = match &f.kind {
-        FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
+        FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin, .. } => {
             let mut d = start("solid.extrude")?;
             d.kind = Kind::Extrude {
                 distance: extent.distance.to_string(),

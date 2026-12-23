@@ -764,21 +764,23 @@ fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|faces| !faces.is_empty() && faces.len() <= 1024)
             .ok_or_else(|| bad(cmd, "faces must contain between 1 and 1024 points"))?;
         let points = faces.iter().map(|point| vec3(point).ok_or_else(|| bad(cmd, "faces must be points [x,y,z]"))).collect::<Result<Vec<_>>>()?;
-        let (id, points, body) = super::face::sketch_of_faces(s, &points, cmd, str_(p, "face_body"))?;
-        Some((id, Some(ProfileSel::Points { points }), Some(body)))
+        let (inline_sketch, points, body) = super::face::inline_sketch_of_faces(s, &points, cmd, str_(p, "face_body"))?;
+        let id = s.doc.next_item_id()?;
+        Some((id, Some(ProfileSel::Points { points }), Some(body), Some(inline_sketch)))
     } else {
         None
     };
-    // A planar body face extrudes like a profile: its boundary is copied into a sketch on it.
-    let (sketch, face_profile, face_body) = if let Some(grouped) = grouped {
+    // A planar body face extrudes like a profile, with its linked boundary stored inline.
+    let (sketch, face_profile, face_body, inline_sketch) = if let Some(grouped) = grouped {
         grouped
     } else {
         match p.get("face").and_then(vec3) {
             Some(fp) => {
-                let (id, inside, body) = super::face::sketch_of_face(s, fp, cmd, str_(p, "face_body"))?;
-                (id, Some(ProfileSel::Points { points: vec![inside] }), Some(body))
+                let (inline_sketch, inside, body) = super::face::inline_sketch_of_face(s, fp, cmd, str_(p, "face_body"))?;
+                let id = s.doc.next_item_id()?;
+                (id, Some(ProfileSel::Points { points: vec![inside] }), Some(body), Some(inline_sketch))
             }
-            None => (feature_sketch(s, p, cmd)?, None, None),
+            None => (feature_sketch(s, p, cmd)?, None, None, None),
         }
     };
     let extent = extent_param(s, p, cmd)?;
@@ -814,6 +816,7 @@ fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kind = FeatureKind::Extrude {
         sketch: SketchId(sketch),
+        inline_sketch: inline_sketch.map(Box::new),
         profiles: match face_profile {
             Some(f) => f,
             None if thin.is_some() => ProfileSel::All,

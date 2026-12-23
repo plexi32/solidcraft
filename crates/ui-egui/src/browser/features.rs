@@ -43,10 +43,15 @@ pub(crate) fn reveal(app: &mut SolveApp, id: u64, body: &str) {
 }
 
 pub(super) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, component: u64, path: &[u64], depth: usize, acts: &mut Actions) {
-    let has_features = match app.tree.model.as_ref().filter(|m| m.matches(&app.session)) {
-        Some(model) => model.features.get(&component).is_some_and(|features| !features.is_empty()),
-        None => app.session.doc.features.iter().any(|feature| feature.component == component && !matches!(feature.kind, FeatureKind::Sketch { .. })),
-    };
+    let marker = app.session.doc.marker;
+    let before_marker = |index: usize| marker.is_none_or(|marker| index < marker);
+    let has_features =
+        match app.tree.model.as_ref().filter(|m| m.matches(&app.session)) {
+            Some(model) => model.features.get(&component).is_some_and(|features| features.iter().any(|&index| before_marker(index))),
+            None => app.session.doc.features.iter().enumerate().any(|(index, feature)| {
+                before_marker(index) && feature.component == component && !matches!(feature.kind, FeatureKind::Sketch { .. })
+            }),
+        };
     if !has_features {
         return;
     }
@@ -68,22 +73,22 @@ pub(super) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, component: u64, path: 
             .features
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| (f.component == component && !matches!(f.kind, FeatureKind::Sketch { .. })).then_some(i))
+            .filter_map(|(i, feature)| (feature.component == component && !matches!(feature.kind, FeatureKind::Sketch { .. })).then_some(i))
             .collect(),
     };
-    for index in indices {
+    for index in indices.into_iter().filter(|&index| before_marker(index)) {
         let Some(feature) = app.session.doc.features.get(index) else { continue };
         let (id, label, icon) = (feature.id, feature.name.clone(), crate::timeline::icon_of(&feature.kind));
         let sketch = crate::timeline::TimelineKind::of(&feature.kind).profile_sketch();
-        // Behind the history marker or suppressed: not built, drawn faint as in the timeline.
-        let dim = feature.suppressed || app.session.doc.marker.is_some_and(|marker| index >= marker);
+        // Suppressed features remain listed but faint, as in the timeline.
+        let dim = feature.suppressed;
         let selected = app.session.selection.contains(&Sel::Feature { id });
         app.tree.remember(&format!("f:{id}"));
         let action = sketch.map(|_| ("sketch", "Edit Profile Sketch"));
         let r = draw_row(
             ui,
             ui.id().with(("browser_feature", id)),
-            &Row { depth: depth + 1, icon, label: &label, selected, dim, action, ..Default::default() },
+            &Row { depth: depth + 1, icon, label: &label, name: true, selected, dim, action, ..Default::default() },
         );
         if r.action
             && let Some(sketch) = sketch
@@ -98,7 +103,10 @@ pub(super) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, component: u64, path: 
                 app.tree.reveal_feature = None;
             }
         }
-        if r.double {
+        if r.slow_rename {
+            click_select(app, ui, format!("f:{id}"), Some(Sel::Feature { id }));
+            start_inline_rename(app, crate::context_menu::RenameWhat::Feature(id), &r);
+        } else if r.double {
             if !path.is_empty() {
                 let _ = app.run("component.activate", json!({"component":component,"occurrence":path.last(),"path":path}));
             }
@@ -106,6 +114,7 @@ pub(super) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, component: u64, path: 
         } else if r.clicked {
             click_select(app, ui, format!("f:{id}"), Some(Sel::Feature { id }));
         }
+        inline_rename(app, ui, &r, &label);
         if let Some(at) = r.secondary {
             acts.menu = Some((at, Target::Feature { id }));
         }
@@ -174,6 +183,25 @@ mod tests {
         assert_eq!(at["ok"], true, "{at}");
         assert_eq!(h.app.session.doc.to_json(), saved);
         assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
+    fn browser_features_after_history_marker_are_not_listed() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"First"})).unwrap();
+        let first = h.app.session.doc.features[0].name.clone();
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":10,"body_name":"Later"})).unwrap();
+        h.app.run("timeline.roll_to", json!({"position":1})).unwrap();
+        h.app.tree.expanded.insert("c0/features".into());
+
+        for cache in ["current", "missing", "stale"] {
+            assert_eq!(feature_rows(&mut h, cache), ["Features".to_owned(), first.clone()], "{cache}");
+        }
+
+        h.app.run("timeline.roll_to", json!({"position":0})).unwrap();
+        for cache in ["current", "missing", "stale"] {
+            assert!(feature_rows(&mut h, cache).is_empty(), "{cache}: an empty rolled-back Features folder is hidden");
+        }
     }
 
     #[test]
@@ -401,7 +429,7 @@ mod tests {
     }
 
     /// A feature's browser row has the timeline's actions: its sketch button and menu edit the
-    /// profile sketch, and the menu suppresses and rolls back; rolled-back rows stay listed.
+    /// profile sketch, the menu suppresses and rolls back, and rolled-back rows leave the browser.
     #[test]
     fn browser_feature_row_edits_its_sketch_suppresses_and_rolls_back() {
         let mut h = Harness::new();
@@ -448,6 +476,7 @@ mod tests {
         let pad_index = h.app.session.doc.feature_index(pad).unwrap();
         assert_eq!(h.app.session.doc.marker, Some(pad_index + 1), "the marker goes right after the feature");
         let labels: Vec<_> = drawn_rows().into_iter().map(|(label, ..)| label).collect();
-        assert!(labels.contains(&block_name), "a rolled-back feature stays listed: {labels:?}");
+        assert!(labels.contains(&pad_name), "the feature before the marker remains listed: {labels:?}");
+        assert!(!labels.contains(&block_name), "a rolled-back feature leaves the browser: {labels:?}");
     }
 }

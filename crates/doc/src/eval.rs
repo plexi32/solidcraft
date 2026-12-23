@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, Plane, Region2, UnitVec3, Vec2, Vec3, regions_apart};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
-use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_drawn_profiles};
+use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 
 use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
@@ -1217,7 +1217,12 @@ pub struct Model {
 /// sketch's texts, the text parameters of their words included), sorted.
 fn param_names(f: &Feature) -> Vec<String> {
     let mut names: Vec<String> = f.kind.expressions().iter().flat_map(|e| expr::references(e)).collect();
-    if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+    let sketch = match &f.kind {
+        FeatureKind::Sketch { sketch, .. } => Some(sketch),
+        FeatureKind::Extrude { inline_sketch: Some(inline), .. } => Some(&inline.sketch),
+        _ => None,
+    };
+    if let Some(sketch) = sketch {
         names.extend(sketch.constraints.iter().filter_map(|c| c.param.clone()));
         names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
         names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
@@ -1760,6 +1765,28 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
                 reads.placed_body(st, tool);
             }
         }
+        FeatureKind::Extrude { inline_sketch: Some(inline), .. } => {
+            reads.drawn_targets(st, f);
+            let plane = &inline.plane;
+            match crate::face_anchor::plane_face_anchor(plane) {
+                Some(anchor) => {
+                    match anchor.author_frame(doc, f.component) {
+                        Ok(m) => frame = Some(m),
+                        Err(e) => e.to_string().hash(&mut h),
+                    }
+                    if anchor.path.is_empty() {
+                        reads.components.insert(anchor.component);
+                    } else {
+                        reads.paths.push(anchor.path.clone());
+                    }
+                }
+                None if plane_reads_geometry(plane) => reads.all = true,
+                None => {}
+            }
+            for link in &inline.sketch.links {
+                reads.link(doc, st, &link.source);
+            }
+        }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
         kind if drawn_tools_change_bodies(kind) => reads.drawn_targets(st, f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -1891,7 +1918,7 @@ impl Model {
             feature,
             name: last.name.clone(),
             plane: last.plane,
-            profiles: find_drawn_profiles(&sketch),
+            profiles: find_profiles(&sketch),
             ends: solidcraft_sketch::loose_ends(&sketch),
             sketch,
             report,
@@ -2207,7 +2234,16 @@ impl Model {
                         }
                         _ => mats,
                     };
-                    next.stamp(&state, f, key, mats);
+                    // An extrude's own profile sketch belongs to the state its faces are named against.
+                    let named_against = match (&f.kind, next.sketches.iter().find(|s| s.feature == f.id)) {
+                        (FeatureKind::Extrude { inline_sketch: Some(_), .. }, Some(own)) => {
+                            let mut with = (*state).clone();
+                            with.sketches.push(own.clone());
+                            Arc::new(with)
+                        }
+                        _ => state.clone(),
+                    };
+                    next.stamp(&named_against, f, key, mats);
                     for b in &mut next.bodies {
                         if !b.transferred {
                             b.component = match doc.body_components.get(&b.name) {
@@ -4887,7 +4923,7 @@ fn feature_tools_with_constructor(
 ) -> Result<Vec<Traced>> {
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
-        FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
+        FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin, .. } => {
             let ss = sketch_in_feature_frame(
                 doc,
                 st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
@@ -6902,9 +6938,73 @@ fn chamfer_with(
     })
 }
 
+fn solve_sketch(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    plane_ref: &PlaneRef,
+    source: &solidcraft_sketch::Sketch,
+    warning: &mut Option<String>,
+) -> Result<()> {
+    let anchor = crate::face_anchor::plane_face_anchor(plane_ref);
+    let fst = match anchor {
+        Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
+        // A sketch that reads no geometry (a fixed plane, no projections) needs no other
+        // component's bodies moved into its frame: placing every body of a large assembly
+        // again was what made each sketch edit as slow as the design is big.
+        None if !plane_reads_geometry(plane_ref) && source.links.is_empty() => std::borrow::Cow::Borrowed(st),
+        None => state_in_frame(doc, st, f.component),
+    };
+    let (plane, face_warning) = match (anchor, plane_ref) {
+        (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
+        // A flat face of a sheet: the panel's exact plane, from its flat region and fold.
+        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => {
+            (doc.resolve_plane_in(vals, &sheet_face_plane_in_frame(doc, st, f.component, plane)?, 0, Some(&fst))?, None)
+        }
+        (None, PlaneRef::Face { plane: picked, at, name, anchor: None }) => face_plane(&fst, picked, *at, name.as_deref()),
+        (None, other) => (doc.resolve_plane_in(vals, other, 0, Some(&fst))?, None),
+    };
+    let mut sketch = source.clone();
+    // A text's outlines are rebuilt from its numbers when the links are refreshed: the
+    // ones its expressions give come first.
+    doc.apply_text_values(vals, &mut sketch)?;
+    let mut warns = match anchor {
+        Some(anchor) => crate::project::refresh_face_anchor_links(doc, vals, &fst, &plane, &mut sketch, anchor),
+        None => crate::project::refresh_links(doc, vals, &fst, &plane, &mut sketch),
+    };
+    drop(fst);
+    sketch.refresh_offsets()?;
+    if let Some(w) = face_warning {
+        warns.insert(0, w);
+    }
+    // The stored sketch is solved for its stored values, with its links where they were stored:
+    // a link that moved must not change the side a dimension from it is on.
+    let stored = sketch.driving_values();
+    let report = doc.solve_sketch(vals, &mut sketch, &stored, Some(source))?;
+    if !report.keeps_orientation() {
+        warns.insert(0, report.failure(|f| format!("the sketch constraints conflict ({f})")));
+    } else {
+        // The solve may have moved the curve a text runs along.
+        warns.extend(crate::project::relay_path_texts(&mut sketch));
+    }
+    if !warns.is_empty() {
+        *warning = Some(warns.join("; "));
+    }
+    sketch.validate_periodic_splines()?;
+    let profiles = find_profiles(&sketch);
+    let ends = solidcraft_sketch::loose_ends(&sketch);
+    st.sketches.retain(|existing| existing.feature != f.id);
+    st.sketches.push(Arc::new(SolvedSketch { feature: f.id, name: f.name.clone(), plane, sketch, report, profiles, ends }));
+    Ok(())
+}
+
 fn eval_feature(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
+    if let FeatureKind::Extrude { inline_sketch: Some(inline), .. } = &f.kind {
+        solve_sketch(doc, vals, f, st, &inline.plane, &inline.sketch, warning)?;
+    }
     match &f.kind {
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
             crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
@@ -6945,58 +7045,7 @@ fn eval_feature(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st:
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st),
-        FeatureKind::Sketch { plane, sketch } => {
-            let anchor = crate::face_anchor::plane_face_anchor(plane);
-            let fst = match anchor {
-                Some(anchor) => crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?,
-                // A sketch that reads no geometry (a fixed plane, no projections) needs no other
-                // component's bodies moved into its frame: placing every body of a large
-                // assembly again is what made each sketch edit as slow as the design is big.
-                None if !plane_reads_geometry(plane) && sketch.links.is_empty() => std::borrow::Cow::Borrowed(st),
-                None => state_in_frame(doc, st, f.component),
-            };
-            let (plane, face_warning) = match (anchor, plane) {
-                (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
-                // A flat face of a sheet: the panel's exact plane, from its flat region and fold.
-                (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => {
-                    (doc.resolve_plane_in(vals, &sheet_face_plane_in_frame(doc, st, f.component, plane)?, 0, Some(&fst))?, None)
-                }
-                (None, PlaneRef::Face { plane: picked, at, name, anchor: None }) => face_plane(&fst, picked, *at, name.as_deref()),
-                (None, other) => (doc.resolve_plane_in(vals, other, 0, Some(&fst))?, None),
-            };
-            let mut sk = sketch.clone();
-            // A text's outlines are rebuilt from its numbers when the links are refreshed: the
-            // ones its expressions give come first.
-            doc.apply_text_values(vals, &mut sk)?;
-            let mut warns = match anchor {
-                Some(anchor) => crate::project::refresh_face_anchor_links(doc, vals, &fst, &plane, &mut sk, anchor),
-                None => crate::project::refresh_links(doc, vals, &fst, &plane, &mut sk),
-            };
-            drop(fst);
-            sk.refresh_offsets()?;
-            if let Some(w) = face_warning {
-                warns.insert(0, w);
-            }
-            // The stored sketch is solved for its stored values, with its links where they
-            // were stored: a link that moved must not change the side a dimension from it is on.
-            let stored = sk.driving_values();
-            let report = doc.solve_sketch(vals, &mut sk, &stored, Some(sketch))?;
-            if !report.keeps_orientation() {
-                warns.insert(0, report.failure(|f| format!("the sketch constraints conflict ({f})")));
-            } else {
-                // The solve may have moved the curve a text runs along.
-                warns.extend(crate::project::relay_path_texts(&mut sk));
-            }
-            if !warns.is_empty() {
-                *warning = Some(warns.join("; "));
-            }
-            sk.validate_periodic_splines()?;
-            let profiles = find_drawn_profiles(&sk);
-            let ends = solidcraft_sketch::loose_ends(&sk);
-            st.sketches.retain(|s| s.feature != f.id);
-            st.sketches.push(Arc::new(SolvedSketch { feature: f.id, name: f.name.clone(), plane, sketch: sk, report, profiles, ends }));
-            Ok(())
-        }
+        FeatureKind::Sketch { plane, sketch } => solve_sketch(doc, vals, f, st, plane, sketch, warning),
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Pipe { operation, targets, .. }
         | FeatureKind::Revolve { operation, targets, .. }

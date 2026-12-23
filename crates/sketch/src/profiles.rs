@@ -429,7 +429,7 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
     segs
 }
 
-fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mut Vec<usize>, max_edges: usize) {
+fn merge_nearby_endpoints(sk: &Sketch, endpoints: &[(usize, usize)], groups: &mut [usize], max_edges: usize) {
     let tol = CONSTRAINED_JOIN_TOL;
     let cell = |p: Vec2| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
     let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();

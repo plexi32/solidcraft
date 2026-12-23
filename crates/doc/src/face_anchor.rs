@@ -559,6 +559,7 @@ mod tests {
                 FeatureKind::Extrude {
                     thin: None,
                     sketch: crate::SketchId(source),
+                    inline_sketch: None,
                     profiles: crate::ProfileSel::Indices { indices: vec![0, 1] },
                     extent,
                     operation: crate::Operation::NewBody,
@@ -670,6 +671,7 @@ mod tests {
                 FeatureKind::Extrude {
                     thin: None,
                     sketch: crate::SketchId(sk),
+                    inline_sketch: None,
                     profiles: crate::ProfileSel::All,
                     extent,
                     operation: crate::Operation::NewBody,

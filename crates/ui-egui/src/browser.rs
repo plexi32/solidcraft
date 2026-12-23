@@ -2,9 +2,9 @@
 //! construction planes, plus document settings and the origin.
 //!
 //! Rows are drawn in code (icons from [`icons`]) and act through commands. A click selects
-//! (Ctrl adds, Shift extends over the visible rows), hovering a body row lights it up in the
-//! viewport, a double-click on a sketch edits it, and a right-click opens the item's menu
-//! ([`crate::context_menu`]).
+//! (Ctrl adds, Shift extends over the visible rows), a slower second click on a name starts
+//! renaming it, hovering a body row lights it up in the viewport, a double-click on a sketch
+//! edits it, and a right-click opens the item's menu ([`crate::context_menu`]).
 
 use crate::ui_kit::{Container, Surface};
 
@@ -388,8 +388,11 @@ pub(crate) enum Mark {
 #[derive(Default)]
 pub(crate) struct RowResp {
     pub(crate) rect: Option<Rect>,
+    pub(crate) label_rect: Option<Rect>,
+    pub(crate) row_id: Option<egui::Id>,
     pub(crate) clicked: bool,
     pub(crate) double: bool,
+    pub(crate) slow_rename: bool,
     pub(crate) secondary: Option<Pos2>,
     pub(crate) fold: bool,
     pub(crate) eye: bool,
@@ -418,7 +421,7 @@ pub(crate) fn draw_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     // While something is dragged (an appearance swatch, drawn under the pointer) `hovered` is
     // off; the row under the pointer still counts, so a drop lands on it.
     let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    let mut out = RowResp { rect: Some(r), hovered: resp.hovered() || dragged_over, ..Default::default() };
+    let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
     if row.selected {
         ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), crate::theme::TabAccent::current(ui.ctx()).soft);
     } else if resp.hovered() || row.mark == Mark::Here {
@@ -454,6 +457,7 @@ pub(crate) fn draw_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     let badges_width = row.badges.len() as f32 * 15.0;
     let action_width = if row.action.is_some() { 22.0 } else { 0.0 };
     let room = (r.right() - 4.0 - badges_width - action_width - label_x).max(0.0);
+    out.label_rect = Some(Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + room, r.bottom() - 1.0)));
     let mut job = egui::text::LayoutJob::simple(label_display.to_string(), font, col, room);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -543,13 +547,34 @@ pub(crate) fn draw_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         None => resp,
     };
     out.on_control = press_on != 0;
-    out.clicked = resp.clicked() && click_on == 0;
+    let clicked = resp.clicked();
+    out.clicked = clicked && click_on == 0;
     out.double = resp.double_clicked() && click_on == 0;
+    out.slow_rename = slow_rename_click(ui, id, clicked, row.name && click_on == 0);
     out.resp = Some(resp.clone());
     if resp.secondary_clicked() {
         out.secondary = resp.interact_pointer_pos().or(Some(r.left_bottom()));
     }
     out
+}
+
+fn slow_rename_click(ui: &egui::Ui, row: egui::Id, clicked: bool, is_name: bool) -> bool {
+    if !clicked {
+        return false;
+    }
+    let key = egui::Id::new("sc_browser_last_name_click");
+    let now = ui.input(|i| i.time);
+    let delay = ui.ctx().options(|options| options.input_options.max_double_click_delay);
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_persisted::<(egui::Id, f64, bool)>(key);
+        data.insert_persisted(key, (row, now, is_name));
+        previous
+    });
+    is_name
+        && now.is_finite()
+        && previous.is_some_and(|(previous_row, previous_time, previous_was_name)| {
+            previous_row == row && previous_was_name && previous_time.is_finite() && now - previous_time > delay
+        })
 }
 
 /// A Ctrl/Shift-aware click on a selectable row.
@@ -1064,7 +1089,7 @@ fn model_body_indices(app: &SolveApp, component: u64) -> Vec<usize> {
 }
 
 fn model_feature_indices(app: &SolveApp, component: u64, sketches: bool) -> Vec<usize> {
-    match app.tree.model.as_ref().filter(|model| model.matches(&app.session)) {
+    let indices = match app.tree.model.as_ref().filter(|model| model.matches(&app.session)) {
         Some(model) => (if sketches { &model.sketches } else { &model.planes }).get(&component).cloned().unwrap_or_default(),
         None => app
             .session
@@ -1084,7 +1109,8 @@ fn model_feature_indices(app: &SolveApp, component: u64, sketches: bool) -> Vec<
                 (f.component == component && kind).then_some(i)
             })
             .collect(),
-    }
+    };
+    if sketches { indices.into_iter().filter(|&index| app.session.doc.marker.is_none_or(|marker| index < marker)).collect() } else { indices }
 }
 
 fn browser_rows(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions) {
@@ -1207,24 +1233,31 @@ fn component_rows_inner(
         }
     }
     if r.clicked {
-        let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        if !ctrl {
-            app.tree.picked_components.clear();
-            let _ = app.run("select.clear", json!({}));
-        }
-        if app.tree.picked_components.contains(&id) {
-            app.tree.picked_components.retain(|c| *c != id);
+        if r.slow_rename {
+            app.tree.picked_components = vec![id];
         } else {
-            app.tree.picked_components.push(id);
+            let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            if !ctrl {
+                app.tree.picked_components.clear();
+                let _ = app.run("select.clear", json!({}));
+            }
+            if app.tree.picked_components.contains(&id) {
+                app.tree.picked_components.retain(|c| *c != id);
+            } else {
+                app.tree.picked_components.push(id);
+            }
         }
     }
-    if r.double {
+    if r.slow_rename {
+        start_inline_rename(app, crate::context_menu::RenameWhat::Component(id), &r);
+    } else if r.double {
         if app.session.doc.parts.contains_key(&id) {
             crate::dialogs_part_size::open(app, id);
         } else {
             let _ = app.run("component.activate", json!({ "component": id }));
         }
     }
+    inline_rename(app, ui, &r, name);
     if r.hovered {
         acts.hover(bodies.iter());
     }
@@ -1346,15 +1379,21 @@ fn occurrence_rows_inner(
     if r.eye {
         let _ = app.run("browser.visibility", json!({"visible": app.session.occurrence_hidden(path), "paths": [path]}));
     }
-    if r.radio || (r.double && !app.session.doc.parts.contains_key(&placement.component)) {
-        let _ = app.run("component.activate", json!({"component": placement.component, "occurrence": placement.occurrence, "path": path}));
-    }
-    if r.double && app.session.doc.parts.contains_key(&placement.component) {
-        crate::dialogs_part_size::open(app, placement.component);
-    }
-    if r.clicked {
+    if r.slow_rename {
         click_select(app, ui, key.clone(), Some(Sel::Occurrence { path: path.to_vec() }));
+        start_inline_rename(app, crate::context_menu::RenameWhat::Component(placement.component), &r);
+    } else {
+        if r.radio || (r.double && !app.session.doc.parts.contains_key(&placement.component)) {
+            let _ = app.run("component.activate", json!({"component": placement.component, "occurrence": placement.occurrence, "path": path}));
+        }
+        if r.double && app.session.doc.parts.contains_key(&placement.component) {
+            crate::dialogs_part_size::open(app, placement.component);
+        }
+        if r.clicked {
+            click_select(app, ui, key.clone(), Some(Sel::Occurrence { path: path.to_vec() }));
+        }
     }
+    inline_rename(app, ui, &r, &placement.label);
     if r.hovered {
         let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
         acts.hover(bodies.iter());
@@ -1519,7 +1558,7 @@ fn origin_rows(app: &mut SolveApp, ui: &mut egui::Ui, depth: usize, acts: &Actio
 pub const STANDARD_VIEWS: [(&str, &str); 4] = [("Top", "top"), ("Front", "front"), ("Right", "right"), ("Home", "home")];
 
 /// Named Views: the standard views, then the design's saved cameras. A double-click restores
-/// one (animated).
+/// one (animated); a slower second click renames a saved view.
 fn named_view_rows(app: &mut SolveApp, ui: &mut egui::Ui, depth: usize, acts: &mut Actions) {
     let key = "namedviews";
     let open = is_open(app, key, false);
@@ -1549,9 +1588,12 @@ fn named_view_rows(app: &mut SolveApp, ui: &mut egui::Ui, depth: usize, acts: &m
             ui.id().with(("view", &name)),
             &Row { depth: depth + 1, icon: "perspective", label: &name, name: true, ..Default::default() },
         );
-        if r.double {
+        if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::View(name.clone()), &r);
+        } else if r.double {
             restore_view(app, &name);
         }
+        inline_rename(app, ui, &r, &name);
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::NamedView { name }));
         }
@@ -1734,21 +1776,29 @@ fn canvas_rows(app: &mut SolveApp, ui: &mut egui::Ui, depth: usize, acts: &mut A
             let _ = app.run("canvas.edit", json!({ "canvas": id, "visible": !visible }));
         }
         if r.clicked {
-            if !ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
-                app.tree.picked_canvases.clear();
-                app.tree.picked_components.clear();
-                app.tree.picked_joints.clear();
-                let _ = app.run("select.clear", json!({}));
-            }
-            if selected {
-                app.tree.picked_canvases.retain(|c| *c != id);
+            if r.slow_rename {
+                app.tree.picked_canvases = vec![id];
             } else {
-                app.tree.picked_canvases.push(id);
+                if !ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                    app.tree.picked_canvases.clear();
+                    app.tree.picked_components.clear();
+                    app.tree.picked_joints.clear();
+                    let _ = app.run("select.clear", json!({}));
+                }
+                if selected {
+                    app.tree.picked_canvases.retain(|c| *c != id);
+                } else {
+                    app.tree.picked_canvases.push(id);
+                }
             }
         }
-        if r.double {
+        if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Canvas(id), &r);
+        }
+        if r.double && !r.slow_rename {
             app.tree.canvas_panel = Some(CanvasPanel::new(app, id, false));
         }
+        inline_rename(app, ui, &r, &name);
         if let Some(p) = r.secondary {
             if !selected {
                 app.tree.picked_canvases = vec![id];
@@ -2142,9 +2192,12 @@ fn folder_rows_at(
                 ..Default::default()
             },
         );
-        if r.fold || r.clicked {
+        if r.slow_rename {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Group(id), &r);
+        } else if r.fold || r.clicked {
             toggle(app, gkey, true);
         }
+        inline_rename(app, ui, &r, &group.label);
         if r.eye {
             toggle_folder(app, gkey);
         }
@@ -2170,21 +2223,24 @@ fn folder_rows_at(
     }
 }
 
-/// The body's name edited in its row (started by a double-click): Enter or leaving the box keeps
-/// the name, Escape cancels.
-fn inline_rename(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect, e: &Entry, depth: usize) {
-    let editing = app.menu.rename.as_ref().is_some_and(|r| r.inline && matches!(&r.what, crate::context_menu::RenameWhat::Body(b) if *b == e.key));
+pub(crate) fn start_inline_rename(app: &mut SolveApp, what: crate::context_menu::RenameWhat, row: &RowResp) {
+    if let Some(row_id) = row.row_id {
+        crate::context_menu::start_inline_rename(app, what, row.rect.map(|rect| rect.left_bottom()).unwrap_or_default(), row_id);
+    }
+}
+
+/// Edit a browser name in its row: Enter or leaving the box keeps the name, Escape cancels.
+pub(crate) fn inline_rename(app: &mut SolveApp, ui: &mut egui::Ui, row: &RowResp, label: &str) {
+    let (Some(edit_rect), Some(row_id)) = (row.label_rect, row.row_id) else { return };
+    let editing = app.menu.rename.as_ref().is_some_and(|rename| rename.inline && rename.inline_id == Some(row_id));
     if !editing {
         return;
     }
     let Some(mut rename) = app.menu.rename.take() else { return };
-    // Where the label starts: the fold arrow, eye and icon come first.
-    let left = row.left() + 2.0 + depth as f32 * INDENT + 14.0 + 18.0 + 21.0;
-    let edit_rect = Rect::from_min_max(pos2(left, row.top() + 1.0), pos2(row.right() - 3.0, row.bottom() - 1.0));
     ui.painter().rect_filled(edit_rect, 3.0, Tokens::get().field);
-    let id = ui.id().with(("browser_rename", &e.row_key));
+    let id = ui.id().with(("browser_rename", row_id));
     let response = crate::ui_kit::inline_name(ui, edit_rect, id, &mut rename.text);
-    crate::scenario::publish_handle(&format!("rename:{}", e.key), edit_rect.center());
+    crate::scenario::publish_handle(&format!("rename:{label}"), edit_rect.center());
     let was_focused = rename.focused;
     if !rename.focused {
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
@@ -2285,23 +2341,19 @@ fn entry_row(
         } else {
             click_select(app, ui, e.row_key.clone(), e.sel.clone());
         }
-        // A double-click renames the row (sketch rows open for editing instead), like F2. A body
-        // is edited in its own row.
-        if r.double {
+        // A double-click or a slower second click renames the row (sketch double-clicks edit
+        // instead), like F2.
+        if r.double || r.slow_rename {
             crate::context_menu::rename_selection(app, r.rect.map(|x| x.left_bottom()).unwrap_or_default());
-            if folder == "bodies"
-                && let Some(rename) = app.menu.rename.as_mut()
-                && matches!(&rename.what, crate::context_menu::RenameWhat::Body(b) if *b == e.key)
+            if let Some(rename) = app.menu.rename.as_mut()
+                && let Some(row_id) = r.row_id
             {
                 rename.inline = true;
+                rename.inline_id = Some(row_id);
             }
         }
     }
-    if folder == "bodies"
-        && let Some(rect) = r.rect
-    {
-        inline_rename(app, ui, rect, e, depth);
-    }
+    inline_rename(app, ui, &r, &e.label);
     if r.hovered && !e.bodies.is_empty() {
         acts.hover(e.bodies.iter());
     }
