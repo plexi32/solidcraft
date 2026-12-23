@@ -312,6 +312,11 @@ fn an_override_at_three_ends_flips_the_long_and_short() {
     assert_eq!((p.corners[0].long, p.corners[0].short), ((a, true), (c, true)));
     // It stands off by the override's gap.
     assert_eq!(p.fits, [Fit { member: b, at_start: false, against: vec![a, c], gap: Some(0.0), coped: None }]);
+    // And follows the override's Coped (#36439).
+    for coped in [true, false] {
+        let p = planned(&segs, &[Override { coped: Some(coped), ..auto(&["a", "b", "c"], false) }]).unwrap();
+        assert_eq!(p.fits, [Fit { member: c, at_start: true, against: vec![a, b], gap: Some(0.0), coped: Some(coped) }]);
+    }
     // A Mitre override has nothing to flip.
     let mitre = Override { corner: CornerType::Mitre, ..auto(&["a", "b", "c"], true) };
     let corner = &planned(&segs, &[mitre]).unwrap().corners[0];
@@ -463,6 +468,10 @@ fn a_crossing_override_with_flip_keeps_the_other_whole() {
     assert!(p.fits.contains(&Fit { member: d1, at_start: false, against: vec![d2], gap: Some(0.0), coped: None }), "{:?}", p.fits);
     assert!(p.fits.contains(&Fit { member: d1b, at_start: true, against: vec![d2], gap: Some(0.0), coped: None }), "{:?}", p.fits);
     assert_eq!(p.crossing_overrides, [0]);
+    // Its own Coped reaches the ends it cuts too (#36439).
+    let p = planned(&segs, &[Override { coped: Some(true), ..auto(&["d1", "d2"], true) }]).unwrap();
+    assert!(p.fits.contains(&Fit { member: d1, at_start: false, against: vec![d2], gap: Some(0.0), coped: Some(true) }), "{:?}", p.fits);
+    assert!(p.fits.contains(&Fit { member: d1b, at_start: true, against: vec![d2], gap: Some(0.0), coped: Some(true) }), "{:?}", p.fits);
     // Without Flip it matches (a crossing's override) and changes nothing else: its pieces' ends there take its gap.
     let mut plain = planned(&segs, &[Override { gap: 3.0, ..auto(&["d2", "d1"], false) }]).unwrap();
     assert_eq!(plain.crossing_overrides, [0]);

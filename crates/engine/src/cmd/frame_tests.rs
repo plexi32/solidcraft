@@ -1415,6 +1415,34 @@ fn an_auto_corner_fits_plain_by_its_own_coped() {
     assert!((left.2[1] - 20.0).abs() < 1e-3 && (left.3[1] - 386.0).abs() < 1e-3, "{r} {left:?}");
 }
 
+/// Three members meet at the origin, the third at 45°: the corner's own Coped reaches the third as it does the second
+/// (#36439). Either way the corner says, each member is as long, and as heavy, as in a frame that says it everywhere.
+#[test]
+fn a_third_member_at_a_corner_follows_the_corners_coped() {
+    let volumes = |frame: bool, corner: Option<bool>| -> Vec<f64> {
+        let mut s = new_sketch();
+        for end in [[600, 0], [0, 400], [300, 300]] {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], end]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        let mut p = json!({"sketch": "Sketch1", "profile": profile, "corner": "auto", "coped": frame});
+        if let Some(coped) = corner {
+            p["corners"] = json!([{"members": ["l1", "l2", "l3"], "kind": "auto", "coped": coped}]);
+        }
+        run(&mut s, "frame.member", p);
+        bodies(&mut s).iter().map(|b| b.1).collect()
+    };
+    let (plain, coped) = (volumes(false, None), volumes(true, None));
+    assert_eq!((plain.len(), coped.len()), (3, 3));
+    // The cope fills the outer radii of the tubes it meets, so the coped third member is the larger.
+    assert!(coped[2] > plain[2] + 100.0, "{plain:?} {coped:?}");
+    for (frame, corner, want) in [(false, true, &coped), (true, false, &plain), (false, false, &plain), (true, true, &coped)] {
+        let got = volumes(frame, Some(corner));
+        assert!(got.len() == 3 && got.iter().zip(want).all(|(a, b)| rel(*a, *b) < 1e-9), "frame {frame}, corner {corner}: {got:?} vs {want:?}");
+    }
+}
+
 #[test]
 fn a_coped_round_tube_is_fishmouthed() {
     let mut s = Session::default();
