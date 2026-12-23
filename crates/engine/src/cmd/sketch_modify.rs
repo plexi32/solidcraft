@@ -5405,8 +5405,10 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         }
         return Ok(Side { distance: d, curves: created.curves, constraints: cons, association: Some(created.association), param: None });
     }
+    // Infinite lines have no ends to run past: the offset has room for them at any distance (#36431).
+    let unbounded = order.iter().all(|(c, _)| sk.curves.get(*c).is_some_and(|c| c.infinite));
     // The lines the offset has no room for go first: the offset is of what is left (#32535).
-    let (order, sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    let (order, sources) = &if unbounded { (order.to_vec(), sources.to_vec()) } else { without_overrun_lines(sk, order, sources, closed, d) };
     let pieces: Vec<Piece> =
         order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "the offset collapses an arc"))?;
     let n = pieces.len();
@@ -5462,13 +5464,28 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     if !closed {
         joints.push((end_of(tail), end_of(tail), None));
     }
+    if unbounded && !closed && n > 1 {
+        if let (Piece::Line(a, b), Some(next)) = (head, joints.get(1).map(|j| j.0))
+            && let Some(first) = joints.first_mut()
+        {
+            let at = cad_geom::sketch::unbounded_end(first.0, next, *a - *b);
+            (first.0, first.1) = (at, at);
+        }
+        if let (Piece::Line(a, b), Some(before)) = (tail, joints.get(n - 1).map(|j| j.1))
+            && let Some(last) = joints.last_mut()
+        {
+            let at = cad_geom::sketch::unbounded_end(last.0, before, *b - *a);
+            (last.0, last.1) = (at, at);
+        }
+    }
     // A straight piece whose joints come out reversed (or meet) was overrun by its
-    // neighbours: the offset is larger than the shape allows there.
+    // neighbours: the offset is larger than the shape allows there. An infinite one only has to
+    // keep two points to be defined by.
     for (k, pc) in pieces.iter().enumerate() {
         if let Piece::Line(a, b) = pc {
             let (ja, jb) = (joints.get(k).map(|j| j.1), joints.get(if closed { (k + 1) % n } else { k + 1 }).map(|j| j.0));
             if let (Some(ja), Some(jb)) = (ja, jb)
-                && (jb - ja).dot(*b - *a) <= TOL * a.dist(*b)
+                && if unbounded { ja.dist(jb) <= TOL } else { (jb - ja).dot(*b - *a) <= TOL * a.dist(*b) }
             {
                 return Err(bad(cmd, "the offset is larger than the shape allows (the offset curves would cross)"));
             }

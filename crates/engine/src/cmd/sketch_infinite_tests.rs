@@ -686,6 +686,59 @@ fn an_offset_of_it_is_infinite_too() {
     assert!(made.iter().all(|id| curve(&sk, id).infinite));
 }
 
+/// Infinite lines have no ends, so the distance between the two points that define one limits no
+/// offset (#36431): lines along the axes, defined 50 apart, offset together by `d` towards either
+/// side of their corner meet at (d, d) or (-d, -d), below, at and past 50. The copies stay infinite
+/// lines with two distinct points, also as the distance is changed afterwards.
+#[test]
+fn joined_infinite_lines_offset_past_their_defining_points() {
+    let check = |s: &Session, made: &[String], d: f64, at: &str| {
+        let sk = sketch(s);
+        assert_eq!(made.len(), 2, "{at}");
+        let mut level = 0;
+        for id in made {
+            let c = curve(&sk, id);
+            assert!(c.infinite, "{at}: {id} is infinite");
+            let CurveKind::Line { a, b } = c.kind else { panic!("{at}: {id} is a line") };
+            let (p, q) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+            assert!(p.dist(q) > 1e-3, "{at}: {id} has a direction: {p:?} {q:?}");
+            let across = (q.y - p.y).abs() < (q.x - p.x).abs();
+            level += usize::from(across);
+            let off = if across { [p.y, q.y] } else { [p.x, q.x] };
+            assert!(off.iter().all(|v| (v - d).abs() < 1e-6), "{at}: {id} lies {off:?} off, not {d}");
+        }
+        assert_eq!(level, 1, "{at}: one copy each way");
+    };
+    for sign in [1.0, -1.0] {
+        for d in [20.0, 49.0, 50.0, 95.3, 400.0] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["h"]}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 50]], "ids": ["v"]}));
+            run(&mut s, "sketch.infinite", json!({"curves": ["h", "v"]}));
+            let at = format!("{sign} x {d}");
+            let r = run(&mut s, "sketch.offset", json!({"curves": ["v"], "distance": d, "chain": true, "side": [sign * 10.0, sign * 10.0]}));
+            let made: Vec<String> = r["curves"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect();
+            check(&s, &made, sign * d, &at);
+            let param = r["param"].as_str().unwrap().to_string();
+            for next in [50.0, 120.0, 10.0] {
+                run(&mut s, "parameters.change", json!({"name": param, "expression": format!("{next} mm")}));
+                check(&s, &made, sign * next, &format!("{at}, then {next}"));
+            }
+        }
+    }
+}
+
+/// Lines with ends keep their limit: the same corner drawn with ordinary lines 50 long has no room
+/// for a copy 60 inside it.
+#[test]
+fn joined_lines_with_ends_still_refuse_an_offset_past_them() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["h"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 50]], "ids": ["v"]}));
+    let e = s.execute("sketch.offset", &json!({"curves": ["v"], "distance": 60, "chain": true, "side": [10, 10]})).unwrap_err().to_string();
+    assert!(e.contains("larger than the shape allows"), "{e}");
+}
+
 /// Coordinate Crosshairs (#22234): one command adds an infinite horizontal and vertical
 /// construction line through the sketch's origin, both fixed, so the sketch keeps no degrees of
 /// freedom; one Undo takes both away. Outside a sketch it is refused.

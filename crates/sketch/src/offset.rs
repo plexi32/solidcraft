@@ -994,11 +994,29 @@ impl Sketch {
                 joints.push((p, p));
             }
             let after = |i: usize| if offset.closed { (i + 1) % n } else { i + 1 };
+            // Infinite lines have no ends to run past, so any distance fits (#36431): only the
+            // points that define the copies have to stay apart.
+            let unbounded = offset.sources.iter().all(|(id, _)| find(id).and_then(|i| self.curves.get(i)).is_some_and(|c| c.infinite));
+            if unbounded && !offset.closed && n > 1 {
+                if let (Some((Shape::Line { a, b }, ..)), Some(next)) = (pieces.first(), joints.get(1).map(|j| j.0))
+                    && let Some(first) = joints.first_mut()
+                {
+                    let at = cad_geom::sketch::unbounded_end(first.0, next, *a - *b);
+                    *first = (at, at);
+                }
+                if let (Some((Shape::Line { a, b }, ..)), Some(before)) = (pieces.last(), joints.get(n - 1).map(|j| j.1))
+                    && let Some(last) = joints.last_mut()
+                {
+                    let at = cad_geom::sketch::unbounded_end(last.0, before, *b - *a);
+                    *last = (at, at);
+                }
+            }
             // A round turns about its centre the way the copies run past it: clockwise for a
             // copy to the left, anticlockwise for one to the right.
             let ccw = offset.distance < 0.0;
             let round_at: Vec<Option<Vec2>> = (0..n).map(|i| rounds.get(&i).map(|r| r.0)).collect();
             if offset.closed
+                && !unbounded
                 && !crosses_itself(&outline, true)
                 && crosses_itself(&cut_to_joints(&pieces, &outline, &joints, &round_at, offset.distance), false)
             {
@@ -1018,7 +1036,7 @@ impl Sketch {
                 let b = joints.get(after(i)).ok_or_else(bad)?.0;
                 let shape = &pieces.get(i).ok_or_else(bad)?.0;
                 if let Shape::Line { a: p, b: q } = shape
-                    && (b - a).dot(*q - *p) <= 1e-9
+                    && if unbounded { b.dist(a) <= 1e-6 } else { (b - a).dot(*q - *p) <= 1e-9 }
                 {
                     return Err(SketchError::Invalid("the offset curves would cross".into()));
                 }

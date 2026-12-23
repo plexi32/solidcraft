@@ -956,9 +956,33 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// The open end of an infinite line's copy whose other end is the corner `corner`, `run` leading
+/// along the line from the corner's side to the open one. It stays at `end` unless the corner has
+/// moved up to it or past it: the line then needs another point to be defined by, `run` from the
+/// corner.
+pub fn unbounded_end(end: Vec2, corner: Vec2, run: Vec2) -> Vec2 {
+    let left = end - corner;
+    if left.x * run.x + left.y * run.y > 1e-3 * (run.x * run.x + run.y * run.y) {
+        end
+    } else {
+        corner + run
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An infinite line's copy defined from (10, 0) back to a corner: the end stays while the
+    /// corner is short of it, and lies a run past the corner once that has reached or passed it.
+    #[test]
+    fn an_infinite_copys_open_end_keeps_clear_of_its_corner() {
+        let (end, run) = (Vec2::new(10.0, 0.0), Vec2::new(10.0, 0.0));
+        for (corner, want) in [(4.0, 10.0), (10.0, 20.0), (25.0, 35.0)] {
+            let at = unbounded_end(end, Vec2::new(corner, 0.0), run);
+            assert_eq!((at.x, at.y), (want, 0.0), "corner at {corner}");
+        }
+    }
 
     /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
     /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of
