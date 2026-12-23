@@ -4799,6 +4799,7 @@ pub fn contour_flange(
     width: f64,
     orientation: &str,
     symmetric: bool,
+    reverse_width: bool,
     flip: bool,
 ) -> Result<SheetBody> {
     if pts.len() < 2 {
@@ -4876,7 +4877,8 @@ pub fn contour_flange(
         altered_by: None,
     };
     let (p0, p1) = if symmetric { (-width, width) } else { (0.0, width) };
-    let (y0, y1) = if ysign > 0.0 { (p0, p1) } else { (-p1, -p0) };
+    let width_sign = if reverse_width { -1.0 } else { 1.0 };
+    let (y0, y1) = if ysign * width_sign > 0.0 { (p0, p1) } else { (-p1, -p0) };
     // First segment: the base panel.
     let (_, l0) = seg_dir(0)?;
     let end0 = l0 - corners.first().map(|(a, u)| setback(*a, *u)).unwrap_or(0.0);
@@ -5223,7 +5225,7 @@ mod tests {
         // Oracle 72: XZ chain (0,0)→(40,0)→(40,−30)→(70,−30), 50 wide.
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, -1.0)).unwrap();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, -30.0), Vec2::new(70.0, -30.0)];
-        let s = contour_flange("Body1", "Steel (mm)", &steel(), &xz, &pts, 50.0, "side1", false, false).unwrap();
+        let s = contour_flange("Body1", "Steel (mm)", &steel(), &xz, &pts, 50.0, "side1", false, false, false).unwrap();
         let b = s.solid().unwrap();
         assert!((vol(&b) - 12097.622).abs() < 1.2, "{}", vol(&b));
         let m = kernel::measure(&b).unwrap();
@@ -5238,7 +5240,7 @@ mod tests {
         let geometry = |orientation, symmetric| {
             let mut rv = steel();
             rv.bend_radius = 1.5;
-            let sheet = contour_flange("Body1", "Steel (mm)", &rv, &xz, &pts, 50.0, orientation, symmetric, false).unwrap();
+            let sheet = contour_flange("Body1", "Steel (mm)", &rv, &xz, &pts, 50.0, orientation, symmetric, false, false).unwrap();
             assert!(sheet.flanges.iter().all(|flange| flange.radius == 1.5));
             let bounds = kernel::measure(&sheet.solid().unwrap()).unwrap().bbox;
             (bounds.min.y, bounds.max.y, bounds.min.z)
@@ -5261,7 +5263,7 @@ mod tests {
         rv.bend_radius = 1.5;
 
         for (orientation, reference_z) in [("center", rv.thickness / 2.0), ("side1", 0.0), ("side2", rv.thickness)] {
-            let sheet = contour_flange("Body1", "Steel (mm)", &rv, &plane, &pts, 50.0, orientation, false, false).unwrap();
+            let sheet = contour_flange("Body1", "Steel (mm)", &rv, &plane, &pts, 50.0, orientation, false, false, false).unwrap();
             for segment in 0..pts.len() - 1 {
                 let direction = (pts[segment + 1] - pts[segment]).normalized().unwrap();
                 let length = pts[segment].dist(pts[segment + 1]);

@@ -18,7 +18,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sheet.flange", "Flange", flange).at("SHEET METAL", "CREATE").icon("flange").params(
         "base: sketch + profiles? (rule?, flip?) | contour: sketch + curves (open chain of lines) + distance; radius? (default: rule); \
          orientation?: center|side1|side2 (where the contour lies across the sheet thickness; default side1); \
-         symmetric?: bool (the distance each way across the sketch plane; total width is twice the distance); rule?, flip?, reverse? (legacy) | \
+         symmetric?: bool (the distance each way across the sketch plane; total width is twice the distance); \
+         rule?, flip?, reverse? (legacy: mirrors the sketch normal if orientation is omitted; with orientation, reverses the one-sided width direction) | \
          edge: edges: [[x,y,z] on top/bottom edges, or {point: [x,y,z], angle?, height?} for an edge with its own angle and height] + \
          height (along the flange, to its far edge), angle? (default 90 deg), radius? (default: rule), \
          height_from?: outer|inner|tangent (where the height is measured from: the outer virtual sharp (default), \

@@ -127,6 +127,38 @@ fn contour_flange_options_round_trip_through_feature_editing() {
 
 /// Hem takes edges and an optional gap; rules make and pick a rule with its expressions.
 #[test]
+fn legacy_reversed_contour_flange_keeps_its_width_side_when_edited() {
+    let mut app = plate(crate::shell::LayoutMode::Docked);
+    app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Contour"})).unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, -30]], "ids": ["l1", "l2"]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run(
+        "sheet.flange",
+        json!({"type": "contour", "sketch": "Contour", "curves": ["l1", "l2"], "distance": "20 mm", "reverse": true}),
+    )
+    .unwrap();
+
+    let body_bbox = |app: &SolveApp| {
+        let state = app.session.world_state();
+        let body = &state.bodies.last().unwrap().body;
+        solidcraft_engine::doc::kernel::measure(body).unwrap().bbox
+    };
+    let before = body_bbox(&app);
+    assert!(before.max.y <= 1e-8, "legacy reverse should put the flange on -Y: {before:?}");
+
+    let feature = app.session.doc.features.last().unwrap().clone();
+    let edit = edit_dialog(&app, feature.id, None).unwrap();
+    let commands = apply_commands(&app, &edit).unwrap();
+    assert_eq!(commands[0].1["params"]["orientation"], "side1");
+    assert_eq!(commands[0].1["params"]["reverse"], true);
+    assert_eq!(commands[0].1["params"]["flip"], false);
+    app.session.execute(&commands[0].0, &commands[0].1).unwrap();
+
+    let after = body_bbox(&app);
+    assert!(before.min.dist(after.min) < 1e-8 && before.max.dist(after.max) < 1e-8, "editing moved the legacy contour flange: before={before:?}, after={after:?}");
+}
+
+#[test]
 fn hem_and_rules() {
     for mode in [crate::shell::LayoutMode::Floating, crate::shell::LayoutMode::Docked] {
         let mut app = plate(mode);

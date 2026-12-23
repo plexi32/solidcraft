@@ -562,7 +562,18 @@ pub(super) fn sheet_eval(
             let pts: Vec<Vec2> = if legacy_reverse { pts.iter().map(|p| Vec2::new(p.x, -p.y)).collect() } else { pts };
             let orientation = orientation.as_deref().unwrap_or("side1");
             let name = new_name(st, f, 0);
-            let sh = sheet::contour_flange(&name, &r.name, &rv, &plane, &pts, w, orientation, *symmetric, *flip != legacy_reverse)?;
+            let sh = sheet::contour_flange(
+                &name,
+                &r.name,
+                &rv,
+                &plane,
+                &pts,
+                w,
+                orientation,
+                *symmetric,
+                *reverse && !legacy_reverse,
+                *flip != legacy_reverse,
+            )?;
             let solid = sh.solid()?;
             st.bodies.push(ModelBody::new(name, solid, f.id));
             st.sheets.push(sh);

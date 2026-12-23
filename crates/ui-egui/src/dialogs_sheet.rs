@@ -98,6 +98,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Contour flange: split its width equally across the sketch plane.
                 symmetric: bool,
                 flip: bool,
+                /// Preserve the width side of legacy contour flanges when edited.
+                reverse: bool,
                 distance: String,
                 rule: usize,
                 /// Edge flanges: the edges with an angle and/or a height of their own (the picked point,
@@ -182,6 +184,7 @@ fn new_flange(app: &SolveApp, ty: usize) -> Sm {
         orientation: 1,
         symmetric: false,
         flip: false,
+        reverse: false,
         distance: crate::dialogs::length_default(&app.session, "20"),
         rule: 0,
         own: Vec::new(),
@@ -256,6 +259,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut [Sel
             orientation,
             symmetric,
             flip,
+            reverse: _,
             distance,
             rule,
             own,
@@ -670,6 +674,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             orientation,
             symmetric,
             flip,
+            reverse,
             distance,
             rule,
             own,
@@ -722,6 +727,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                         "distance": distance,
                         "orientation": CONTOUR_ORIENTATION_VALUES.get(*orientation).copied().unwrap_or("side1"),
                         "symmetric": symmetric,
+                        "reverse": reverse,
                     });
                     put(&mut p, &[("radius", radius)]);
                     p
@@ -850,15 +856,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         }
         FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse, .. } => {
             let mut f = new_flange(app, 2);
-            if let Sm::Flange { flip: fl, rule: r, distance: d, radius: rad, orientation: o, symmetric: sym, .. } = &mut f {
-                *fl = *flip != (*reverse && orientation.is_none());
+            if let Sm::Flange { flip: fl, rule: r, distance: d, radius: rad, orientation: o, symmetric: sym, reverse: rev, .. } = &mut f {
+                *fl = *flip;
+                *rev = *reverse;
                 *r = rule_index(rule);
                 *d = distance.to_string();
                 *rad = radius.as_ref().map(ToString::to_string).unwrap_or_default();
                 *o = orientation
                     .as_deref()
                     .and_then(|value| CONTOUR_ORIENTATION_VALUES.iter().position(|candidate| *candidate == value))
-                    .unwrap_or_else(|| if *reverse { 2 } else { 1 });
+                    .unwrap_or(1);
                 *sym = *symmetric;
             }
             (f, curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, app.session.active_sketch)).collect())
@@ -894,6 +901,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 orientation: 1,
                 symmetric: false,
                 flip: *flip,
+                reverse: false,
                 distance: crate::dialogs::length_default(&app.session, "20"),
                 rule: 0,
                 own,
