@@ -1530,15 +1530,19 @@ fn a_sketch_spline_of_many_pieces_measures_its_nearest_piece() {
 }
 
 /// What a spline is measured against without an exact solve is said to be approximate: a datum
-/// plane and a sketch region.
+/// plane and a square sketch region. A region is measured to its outline, so a round one is exact.
 #[test]
-fn a_sketch_spline_against_a_plane_or_a_region_says_it_is_approximate() {
+fn a_sketch_spline_against_a_plane_or_a_square_region_says_it_is_approximate() {
     let mut s = Session::default();
     let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
     let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 5], [10, 25], [20, 5]], "degree": 2}));
     run(&mut s, "sketch.circle.center", json!({"center": [10, 40], "radius": 5}));
     run(&mut s, "sketch.finish", json!({}));
-    for (other, want) in [(json!({"type": "plane", "name": "XZ"}), 5.0), (json!({"type": "profile", "sketch": sketch, "index": 0}), 20.0)] {
+    let square = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    drawn_curve(&mut s, &square, "sketch.line", json!({"points": [[0, 40], [20, 40], [20, 60], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    exact_both_ways(&mut s, &spline, &json!({"type": "profile", "sketch": sketch, "index": 0}), 20.0);
+    for (other, want) in [(json!({"type": "plane", "name": "XZ"}), 5.0), (json!({"type": "profile", "sketch": square, "index": 0}), 25.0)] {
         let r = measure(&mut s, vec![spline.clone(), other]);
         assert!(close(&r["distance_mm"], want, 0.1), "{r}: want about {want}");
         assert_eq!(r["closest_exact"], false, "{r}");

@@ -983,8 +983,8 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 
 /// A sketch spline or conic, as its exact pieces `path`, against another item: a body's faces or
 /// edges, a whole body, a point, a sketch line, arc, circle or ellipse, an axis (as the segment of
-/// it beside the curve), or another spline or conic. `None` for an item with no exact form here (a
-/// mesh body, a profile, a datum plane).
+/// it beside the curve), the outline of a round profile, or another spline or conic. `None` for an
+/// item with no exact form here (a mesh body, any other profile, a datum plane).
 fn path_to_item(
     st: &solidcraft_doc::ModelState,
     path: &[PathSeg],
@@ -1349,7 +1349,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         let has_path = [a, b].iter().any(|x| matches!(x.exact, Some(Exact::Path(_))));
         match exact_closest(&world, a, b) {
             Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
-            // A spline or a conic against an item with no exact form here (a profile, a mesh body).
+            // A spline or a conic against an item with no exact form here (a square profile, a mesh body).
             Ok(None) if has_path && out.distance_mm.is_some() => {
                 out.closest_exact = Some(false);
                 out.closest_note = Some("approximate, from the curve's drawn polyline".into());
