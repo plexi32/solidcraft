@@ -8139,7 +8139,8 @@ fn offset_face_leaves_an_imported_closed_surface_a_surface() {
 /// Transform Face, Draft and Reverse Normal leave it a surface body too (#40402). Transform Face
 /// moves the end out by 2, to 1320π. Draft turns the outer wall by 2° about the end at y = 0, so
 /// the wall is a cone from radius 20 to r = 20 - 10·tan 2°: the bore 200π, the ends 300π and
-/// π(r² - 100), the wall π(20 + r)·10/cos 2°.
+/// π(r² - 100), the wall π(20 + r)·10/cos 2°. Reverse Normal turns every face over and keeps the
+/// 1200π, which Measure gives though the record it leaves is inside out.
 #[test]
 fn face_edits_leave_an_imported_closed_surface_a_surface() {
     use std::f64::consts::PI;
@@ -8149,6 +8150,7 @@ fn face_edits_leave_an_imported_closed_surface_a_surface() {
     for (command, params, area) in [
         ("solid.transform_face", json!({"body": "Ring", "face": [15, 10, 0], "translate": [0, 2, 0]}), 1320.0 * PI),
         ("solid.draft", json!({"body": "Ring", "faces": [[20, 5, 0]], "angle": "2 deg", "neutral": "XZ"}), drafted),
+        ("surface.reverse_normal", json!({"body": "Ring"}), 1200.0 * PI),
     ] {
         let (mut drawn, mut read) = closed_ring_drawn_and_read();
         for (s, what) in [(&mut drawn, "made in the design"), (&mut read, "read from STEP")] {
@@ -8157,11 +8159,6 @@ fn face_edits_leave_an_imported_closed_surface_a_surface() {
             assert_ring_is_a_closed_surface(s, area, &what);
         }
     }
-    let (_, mut read) = closed_ring_drawn_and_read();
-    read.execute("surface.reverse_normal", &json!({"body": "Ring"})).unwrap();
-    let state = read.model.state();
-    let ring = state.body("Ring").unwrap();
-    assert!(ring.is_surface() && ring.is_closed_sheet() && !ring.is_closed(), "turned over: a closed surface body");
 }
 
 /// A mutual trim of three takes a closed surface too: the can, the flat square at z = -8 and an
