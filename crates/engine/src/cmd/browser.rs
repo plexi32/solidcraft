@@ -3569,11 +3569,8 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
         }
     }
     // Where the first body can't take `name` itself, the numbers after it are looked up too.
-    let mut unbuilt = unbuilt_body_names(s, name, false);
-    let numbered = olds.len() > 1 || olds.iter().any(|old| old != name) && (taken.contains(name) || unbuilt.contains_key(name));
-    if numbered {
-        unbuilt = unbuilt_body_names(s, name, true);
-    }
+    let numbered = olds.len() > 1 || olds.iter().any(|old| old != name) && taken.contains(name);
+    let unbuilt = unbuilt_body_names(s, name, numbered);
     taken.extend(unbuilt.keys().map(String::as_str));
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
@@ -3595,13 +3592,14 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
 /// uses one that does. Such a body comes back under its name, and a body renamed to it meanwhile
 /// would lose the name to it, or take its place in later features (#40709).
 ///
-/// Most of these names are stored in their feature. A counted one (`Body3`), a copy's (`Lid (2)`) or
-/// one its feature works out (a pattern's names template, a frame member, a file's own body names)
-/// may not be, so for a name of the first two forms, with a feature of the last kind, or with
-/// `numbered` (the caller numbers names itself), the whole design is also built once on a scratch
-/// copy, where a feature is not built now.
+/// The whole design is built once on a scratch copy to see them: a counted name (`Body3`), a copy's
+/// (`Lid (2)`) or one its feature works out (a pattern's names template, a frame member, a file's own
+/// body names) may not be stored, and a feature may store names it does not use, as a box turned into
+/// a join does. Of a feature that fails there too, every stored name counts. Empty, without that
+/// build, where `name` can be none of these and `numbered` (the caller numbers names itself) is off.
 fn unbuilt_body_names(s: &Session, name: &str, numbered: bool) -> BTreeMap<String, String> {
-    let unbuilt: Vec<_> = s.doc.features.iter().filter(|f| s.model.result(f.id).is_none_or(|r| r.skipped || r.error.is_some())).collect();
+    let is_unbuilt = |s: &Session, id: u64| s.model.result(id).is_none_or(|r| r.skipped || r.error.is_some());
+    let unbuilt: Vec<_> = s.doc.features.iter().filter(|f| is_unbuilt(s, f.id)).collect();
     let mut names = BTreeMap::new();
     if unbuilt.is_empty() {
         return names;
@@ -3614,18 +3612,23 @@ fn unbuilt_body_names(s: &Session, name: &str, numbered: bool) -> BTreeMap<Strin
         }
         _ => false,
     });
+    // Each stored name with its feature.
+    let mut stored: Vec<(&str, &solidcraft_doc::Feature)> = Vec::new();
     for f in unbuilt {
         // The names of what a cut keeps stay stored when it no longer keeps it.
         let kept = f.kept_names.iter().filter(|_| f.keep_removed);
-        // So do the renamed pieces of a join that splits off what only touches (#30840).
-        for n in f.body_names.iter().chain(kept).chain(&f.split_names).filter(|n| n.starts_with(name)) {
-            names.entry(n.clone()).or_insert_with(|| f.name.clone());
-        }
+        // A frame member keeps its names by line, and a join those of the pieces it splits off (#30840).
+        let members = match &f.kind {
+            FeatureKind::FrameMember { names, .. } => Some(names.values()),
+            _ => None,
+        };
+        let all = f.body_names.iter().chain(kept).chain(&f.split_names).chain(members.into_iter().flatten());
+        stored.extend(all.filter(|n| n.starts_with(name)).map(|n| (n.as_str(), f)));
     }
     let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let counted = name.strip_prefix("Body").is_some_and(digits);
     let copy = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).is_some_and(|(_, k)| digits(k));
-    if !numbered && (names.contains_key(name) || !(counted || copy || works_out_names)) {
+    if !(numbered || counted || copy || works_out_names || stored.iter().any(|(n, _)| *n == name)) {
         return names;
     }
     let mut whole = s.scratch();
@@ -3637,12 +3640,17 @@ fn unbuilt_body_names(s: &Session, name: &str, numbered: bool) -> BTreeMap<Strin
     whole.refresh();
     let built: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for b in whole.model.results.iter().flat_map(|r| r.state.bodies.iter()) {
-        if b.name.starts_with(name)
-            && !built.contains(b.name.as_str())
-            && !names.contains_key(&b.name)
-            && let Some(maker) = whole.doc.feature(b.feature)
-        {
+        if !b.name.starts_with(name) || built.contains(b.name.as_str()) || names.contains_key(&b.name) {
+            continue;
+        }
+        let maker = stored.iter().find(|(n, _)| *n == b.name).map(|(_, f)| *f).or_else(|| whole.doc.feature(b.feature));
+        if let Some(maker) = maker {
             names.insert(b.name.clone(), maker.name.clone());
+        }
+    }
+    for (n, f) in stored {
+        if is_unbuilt(&whole, f.id) {
+            names.entry(n.to_string()).or_insert_with(|| f.name.clone());
         }
     }
     names
@@ -6730,7 +6738,7 @@ mod tests {
     /// marker or failing. Every body has its own volume afterwards.
     #[test]
     fn renaming_a_body_to_the_name_of_one_that_is_not_built_is_refused() {
-        let volumes = |s: &mut Session| -> BTreeMap<String, f64> {
+        let volumes = |s: &mut Session| -> std::collections::BTreeMap<String, f64> {
             let measured = run(s, "inspect.measure", json!({}));
             measured["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().into(), b["volume_mm3"].as_f64().unwrap())).collect()
         };
@@ -6833,6 +6841,36 @@ mod tests {
         run(&mut s, "body.rename", json!({"bodies": ["Q"], "name": "Lid"}));
         run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": false}));
         assert_eq!(names(&s), ["A", "Lid", "Lid (2)"]);
+    }
+
+    /// A join may store a name for a body of its own that it does not make: while the join is
+    /// suppressed, that name is free (#40709).
+    #[test]
+    fn renaming_a_body_to_a_name_a_suppressed_join_stores_but_does_not_use_works() {
+        for list in [false, true] {
+            let mut s = Session::default();
+            let block = |x: i32, operation: &str| json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": operation});
+            let mut a = block(0, "new");
+            a["body_name"] = json!("A");
+            run(&mut s, "solid.box", a);
+            let mut join = block(5, "join");
+            join["targets"] = json!(["A"]);
+            join["name"] = json!("Join");
+            run(&mut s, "solid.box", join);
+            let mut q = block(50, "new");
+            q["body_name"] = json!("Q");
+            run(&mut s, "solid.box", q);
+            let mut doc = (*s.doc).clone();
+            doc.features[1].body_names = vec!["Tool".to_string()];
+            let mut s = Session::new(doc);
+            s.refresh();
+            assert_eq!(names(&s), ["A", "Q"]);
+            run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": true}));
+            let params = if list { json!({"bodies": ["Q"], "name": "Tool"}) } else { json!({"body": "Q", "name": "Tool"}) };
+            assert_eq!(run(&mut s, "body.rename", params)["name"], "Tool", "list {list}");
+            run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": false}));
+            assert_eq!(names(&s), ["A", "Tool"], "list {list}");
+        }
     }
 
     /// The Rename in the browser sends a list of one (`bodies`): it takes the removed body's name
