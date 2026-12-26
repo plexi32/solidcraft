@@ -1007,9 +1007,10 @@ fn path_to_item(
             Some(EllipseTarget::Segment { start, end }) if start == end => path_point_closest(path, start.into()).map(Some),
             Some(EllipseTarget::Segment { start, end }) => paths_closest(path, &[PathSeg::Line { a: start.into(), b: end.into() }]).map(Some),
             Some(EllipseTarget::Arc { center, normal, start, radius, angle }) => {
-                let y_axis = Vec3::from(normal).cross(start.into()).into();
-                let circle = Curve::Circle { frame: Frame { origin: center, x_axis: start, y_axis }, radius };
-                curve_path(&circle, [0.0, angle]).and_then(|to| paths_closest(path, &to)).map(Some)
+                let center = Vec3::from(center);
+                let from = center + Vec3::from(start) * radius;
+                let arc = solidcraft_kernel::datum::arc_curve(center, normal.into(), radius, from, angle);
+                arc.and_then(|(circle, turn)| curve_path(&circle, turn)).and_then(|to| paths_closest(path, &to)).map(Some)
             }
             Some(EllipseTarget::Ellipse { curve }) => curve_path(&curve, whole_turn).and_then(|to| paths_closest(path, &to)).map(Some),
             Some(EllipseTarget::Plane { .. }) | None => Ok(None),
