@@ -855,7 +855,8 @@ impl ModelBody {
             if !self.is_closed_sheet() || self.body.is_surface() {
                 return Err(refused);
             }
-            let m = kernel::measure(&self.exchange_body()?)?;
+            let surface = self.exchange_body()?;
+            let m = kernel::measure(&surface)?;
             let _ = self.measured.set((self.body.clone(), m.clone()));
             Ok(m)
         })
