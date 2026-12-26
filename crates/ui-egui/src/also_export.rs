@@ -135,7 +135,6 @@ fn take_up(app: &mut SolveApp, wait: bool) {
 }
 
 /// Wait for every export being written and take them up, as [`tick`] does once each is done.
-#[cfg(test)]
 pub(crate) fn finish(app: &mut SolveApp) {
     take_up(app, true);
 }
