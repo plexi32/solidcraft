@@ -636,6 +636,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The design `result` measured ([`measured_design`]), and the section where it
                 /// measured a cut face.
                 at: Option<((String, usize, u64), Option<crate::cut_face::CutBy>)>,
+                /// The measurement of `of` still running beside the window (#40486).
+                running: Option<crate::measure_job::Measuring>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
@@ -1962,6 +1964,7 @@ impl Dialog {
                     result: None,
                     of: Vec::new(),
                     at: None,
+                    running: None,
                     show: None,
                     labels: Default::default(),
                 },
@@ -8259,18 +8262,26 @@ const MEASURE_SEVERAL_ITEMS: usize = 64;
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
     let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
-    if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
-        && (*of != items || *at != now)
-    {
+    let Kind::Measure { result, of, at, running, labels, .. } = &mut d.kind else { return };
+    if *of != items || *at != now {
         // Another measurement: its labels start in their own places.
         if *of != items {
             *labels = Default::default();
         }
+        // Picks measured no more stop being measured.
+        (*result, *running) = (None, None);
         // A cut face still being looked for is measured once it is found.
         let ready = !crate::cut_face::awaited(app, &items);
-        *result = (ready && !items.is_empty()).then(|| app.session.measure_items(&items));
+        if ready && !items.is_empty() {
+            match crate::measure_job::start(app, &items) {
+                crate::measure_job::Started::Done(r) => *result = Some(r),
+                crate::measure_job::Started::Running(r) => *running = Some(r),
+            }
+        }
         *of = items;
         *at = now.filter(|_| ready);
+    } else if let Some(r) = running.as_ref().and_then(crate::measure_job::Measuring::take) {
+        (*result, *running) = (Some(r), None);
     }
 }
 
@@ -8786,6 +8797,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     d.sync_thread(&app.session);
     d.sync_material(&app.session);
     update_measure(app, &mut d);
+    if matches!(d.kind, Kind::Measure { running: Some(_), .. }) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
     update_fill_cells(app, &mut d);
     // A refused OK's error is about the inputs it ran with (#641). Once a value (in the dialog,
     // or on the canvas, which the viewport applied earlier this frame), a pick or the design (a

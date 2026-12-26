@@ -2769,7 +2769,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, running, show, dual_units, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2781,7 +2781,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
-            measure_rows(app, host, result.as_ref(), show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
+            measure_rows(app, host, result.as_ref(), running.is_some(), show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3065,6 +3065,7 @@ fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
     r: Option<&Value>,
+    running: bool,
     show: &mut Option<Shown>,
     dual: &mut bool,
     (spacing, enclosed): (&mut bool, &mut bool),
@@ -3086,9 +3087,10 @@ fn measure_rows(
         *enclosed = !before.1;
     }
     let Some(r) = r else {
-        let hint = match (*spacing, *enclosed) {
-            (true, _) => tr!("measure.spacing_hint"),
-            (_, true) => tr!("measure.enclosed_hint"),
+        let hint = match (running, *spacing, *enclosed) {
+            (true, ..) => tr!("ui.properties.measuring"),
+            (_, true, _) => tr!("measure.spacing_hint"),
+            (_, _, true) => tr!("measure.enclosed_hint"),
             _ => tr!("pick one or two vertices, edges or faces"),
         };
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
@@ -3314,7 +3316,7 @@ mod tests {
                         },
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, (&mut false, &mut false), &mut None)
+                                measure_rows(&h.app, ui, Some(&r), false, &mut None, &mut true, (&mut false, &mut false), &mut None)
                             })
                         },
                     );
@@ -3382,7 +3384,9 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, Some(result), shown, &mut dual, (&mut false, &mut false), &mut None));
+                        crate::ui_kit::scope(ui, |ui| {
+                            measure_rows(app, ui, Some(result), false, shown, &mut dual, (&mut false, &mut false), &mut None)
+                        });
                     },
                 )
             };

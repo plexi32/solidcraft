@@ -1304,9 +1304,16 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         }
     }
     if let [a, b] = described.as_slice() {
+        // The kernel's answer for two faces needs no display mesh, whose search would only be
+        // replaced by it (#40486).
+        let exact = exact_closest(&world, a, b);
+        let two_faces = matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. })));
         let near = match (axis_line(a).filter(|_| is_axis(0)), axis_line(b).filter(|_| is_axis(1))) {
             (Some((p, d)), Some((q, e))) => Some(super::measure_shape::line_line(p, d, q, e)),
-            _ => closest(a, b),
+            _ => match &exact {
+                Ok(Some(e)) if two_faces => Some((e.from, e.to)),
+                _ => closest(a, b),
+            },
         };
         let far = farthest(&a.geo, &b.geo);
         let c = centre(&a.shape, &b.shape);
@@ -1333,11 +1340,11 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // surfaces do, not where the display mesh's chords and triangles do (#17823). Where the
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
-        match exact_closest(&world, a, b) {
+        match exact {
             Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
             Ok(None) => {}
             Err(e) => {
-                if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
+                if two_faces {
                     return Err(crate::EngineError::Other(e));
                 }
                 out.closest_exact = Some(false);
