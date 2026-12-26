@@ -3483,7 +3483,9 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(list) = p.get("bodies").filter(|v| !v.is_null()) else {
         let given = str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?;
-        let renamed = rename_one(s, cmd, given, new_name(cmd, p)?, true)?;
+        let name = new_name(cmd, p)?;
+        refuse_unbuilt_name(s, cmd, given, name)?;
+        let renamed = rename_one(s, cmd, given, name, true)?;
         return reply(cmd, renamed);
     };
     // Several bodies with one name (#12341): each in turn takes the first of `name`,
@@ -3554,8 +3556,8 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The names `body.rename` gives `bodies` (#12341): each in turn takes the first of `name`,
 /// `name (2)`, `name (3)`… that is its own name now, or that no body has (the listed ones
-/// included, as they are renamed one after another), no Remove feature keeps, and no earlier body
-/// of the list took.
+/// included, as they are renamed one after another), no Remove feature keeps, no body that is not
+/// built now has ([`unbuilt_body_names`]), and no earlier body of the list took.
 fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     let st = s.model.state();
     // Sets, not lists: with up to MAX_RENAMED_BODIES bodies, each trying many candidates, a
@@ -3566,6 +3568,13 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
+    // Where the first body can't take `name` itself, the numbers after it are looked up too.
+    let mut unbuilt = unbuilt_body_names(s, name, false);
+    let numbered = olds.len() > 1 || olds.iter().any(|old| old != name) && (taken.contains(name) || unbuilt.contains_key(name));
+    if numbered {
+        unbuilt = unbuilt_body_names(s, name, true);
+    }
+    taken.extend(unbuilt.keys().map(String::as_str));
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
     for old in olds {
@@ -3579,6 +3588,83 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
         out.push(pick);
     }
     out
+}
+
+/// The names starting with `name` of bodies the design makes but that are not built now, each with
+/// the feature that makes it: its feature is suppressed, lies past the history marker or fails, or
+/// uses one that does. Such a body comes back under its name, and a body renamed to it meanwhile
+/// would lose the name to it, or take its place in later features (#40709).
+///
+/// Most of these names are stored in their feature. A counted one (`Body3`), a copy's (`Lid (2)`) or
+/// one its feature works out (a pattern's names template, a frame member, a file's own body names)
+/// may not be, so for a name of the first two forms, with a feature of the last kind, or with
+/// `numbered` (the caller numbers names itself), the whole design is also built once on a scratch
+/// copy, where a feature is not built now.
+fn unbuilt_body_names(s: &Session, name: &str, numbered: bool) -> BTreeMap<String, String> {
+    let unbuilt: Vec<_> = s.doc.features.iter().filter(|f| s.model.result(f.id).is_none_or(|r| r.skipped || r.error.is_some())).collect();
+    let mut names = BTreeMap::new();
+    if unbuilt.is_empty() {
+        return names;
+    }
+    let works_out_names = unbuilt.iter().any(|f| match &f.kind {
+        FeatureKind::Pattern { body_name_template, .. } => body_name_template.is_some(),
+        FeatureKind::FrameMember { .. } => true,
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::BoundingSolid { .. } => {
+            f.body_names.is_empty() || f.body_names.iter().any(|n| n.trim().is_empty())
+        }
+        _ => false,
+    });
+    for f in unbuilt {
+        // The names of what a cut keeps stay stored when it no longer keeps it.
+        let kept = f.kept_names.iter().filter(|_| f.keep_removed);
+        // So do the renamed pieces of a join that splits off what only touches (#30840).
+        for n in f.body_names.iter().chain(kept).chain(&f.split_names).filter(|n| n.starts_with(name)) {
+            names.entry(n.clone()).or_insert_with(|| f.name.clone());
+        }
+    }
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let counted = name.strip_prefix("Body").is_some_and(digits);
+    let copy = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).is_some_and(|(_, k)| digits(k));
+    if !numbered && (names.contains_key(name) || !(counted || copy || works_out_names)) {
+        return names;
+    }
+    let mut whole = s.scratch();
+    let doc = whole.doc_mut();
+    doc.marker = None;
+    for f in &mut doc.features {
+        f.suppressed = false;
+    }
+    whole.refresh();
+    let built: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
+    for b in whole.model.results.iter().flat_map(|r| r.state.bodies.iter()) {
+        if b.name.starts_with(name)
+            && !built.contains(b.name.as_str())
+            && !names.contains_key(&b.name)
+            && let Some(maker) = whole.doc.feature(b.feature)
+        {
+            names.insert(b.name.clone(), maker.name.clone());
+        }
+    }
+    names
+}
+
+/// Refuse `name` for the body `given` where a body that is not built now has it
+/// ([`unbuilt_body_names`]). A name a body has now or a Remove feature keeps is not looked at:
+/// [`rename_one`] refuses the one and frees the other.
+fn refuse_unbuilt_name(s: &Session, cmd: &str, given: &str, name: &str) -> Result<()> {
+    let removed = |f: &solidcraft_doc::Feature| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name));
+    if s.own_body_name(given).is_none_or(|old| old == name) || s.model.state().body(name).is_some() || s.doc.features.iter().any(removed) {
+        return Ok(());
+    }
+    match unbuilt_body_names(s, name, false).remove(name) {
+        Some(maker) => Err(bad(
+            cmd,
+            format!(
+                "`{name}` is the name of a body of feature `{maker}`, which is suppressed, after the history marker or failing now; choose a different body name"
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What [`move_removed_body_aside`] did with a name a Remove feature may keep.
@@ -6634,6 +6720,119 @@ mod tests {
             }
             assert!(s.model.results.iter().all(|r| r.error.is_none()));
         }
+    }
+
+    /// The name of a body that is not built now is not given to another one (#40709): when that body
+    /// came back, a Combine cut it in place of the renamed one. `body` refuses the name and says
+    /// which feature has it, `bodies` takes the next free one, with a name stored in the feature,
+    /// a counted one (`Body1`) and a pattern copy's, whose `P (2)` is no free number either,
+    /// or one from a names template, and whether its feature is suppressed, after the history
+    /// marker or failing. Every body has its own volume afterwards.
+    #[test]
+    fn renaming_a_body_to_the_name_of_one_that_is_not_built_is_refused() {
+        let volumes = |s: &mut Session| -> BTreeMap<String, f64> {
+            let measured = run(s, "inspect.measure", json!({}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().into(), b["volume_mm3"].as_f64().unwrap())).collect()
+        };
+        for (case, taken, next) in [
+            ("stored", "P", "P (2)"),
+            ("counted", "Body1", "Body1 (2)"),
+            ("copy", "P (2)", "P (2) (2)"),
+            ("numbered", "P", "P (3)"),
+            ("template", "Wall 7", "Wall 7 (2)"),
+            ("marker", "P", "P (2)"),
+            ("failing", "P", "P (2)"),
+        ] {
+            let mut s = Session::default();
+            let block = |feature: &str, at: [i32; 3], size: [i32; 3]| json!({"length": size[0], "width": size[1], "height": size[2], "corner": at, "operation": "new", "name": feature});
+            // P is 3600 mm³ and stands apart; Q is 6000 mm³, and T cuts 2000 mm³ off it.
+            let mut p = block("BoxP", [0, 0, 0], [18, 20, 10]);
+            let mut q = block("BoxQ", [100, 0, 0], [30, 20, 10]);
+            q["body_name"] = json!("Q");
+            if case != "counted" {
+                p["body_name"] = json!("P");
+            }
+            if case == "failing" {
+                run(&mut s, "parameters.add", json!({"name": "long", "expression": "18 mm"}));
+                p["length"] = json!("long");
+            }
+            if case != "marker" {
+                run(&mut s, "solid.box", p.clone());
+            }
+            if ["copy", "numbered", "template"].contains(&case) {
+                let mut pattern = json!({"bodies": ["P"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50});
+                if case == "template" {
+                    pattern["body_name_template"] = json!("Wall {i}");
+                    pattern["body_name_start"] = json!(7);
+                }
+                run(&mut s, "solid.pattern.rectangular", pattern);
+            }
+            run(&mut s, "solid.box", q);
+            let mut t = block("BoxT", [120, 0, 0], [30, 20, 10]);
+            t["body_name"] = json!("T");
+            run(&mut s, "solid.box", t);
+            run(&mut s, "solid.combine", json!({"target": "Q", "tools": ["T"], "operation": "cut"}));
+            let at = s.doc.features.len();
+            if case == "marker" {
+                run(&mut s, "solid.box", p);
+            }
+            let whole = volumes(&mut s);
+            assert!((whole["Q"] - 4000.0).abs() < 1e-6 && (whole[taken] - 3600.0).abs() < 1e-6, "{case}: {whole:?}");
+            let show = |s: &mut Session, shown: bool| match (case, shown) {
+                ("marker", true) => run(s, "timeline.rollback", json!({"position": "end"})),
+                ("marker", false) => run(s, "timeline.rollback", json!({"position": at})),
+                // A box of no length fails.
+                ("failing", _) => run(s, "parameters.change", json!({"name": "long", "expression": if shown { "18 mm" } else { "0 mm" }})),
+                _ => run(s, "timeline.suppress", json!({"features": ["BoxP"], "suppressed": !shown})),
+            };
+
+            show(&mut s, false);
+            assert!(!names(&s).contains(&taken.to_string()), "{case}: {:?}", names(&s));
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let error = s.execute("body.rename", &json!({"body": "Q", "name": taken})).unwrap_err().to_string();
+            assert!(error.contains(taken) && error.contains("suppressed, after the history marker"), "{case}: {error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{case}: a refused rename changes nothing");
+            let renamed = run(&mut s, "body.rename", json!({"bodies": ["Q"], "name": taken}));
+            assert_eq!(renamed["name"], next, "{case}");
+            show(&mut s, true);
+            let mut want = whole;
+            let q = want.remove("Q").unwrap();
+            want.insert(next.into(), q);
+            let got = volumes(&mut s);
+            assert!(got.keys().eq(want.keys()) && got.iter().all(|(n, v)| (v - want[n]).abs() < 1e-6), "{case}: {got:?}, want {want:?}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
+
+            // Another name is free as before.
+            show(&mut s, false);
+            run(&mut s, "body.rename", json!({"body": next, "name": "Lid"}));
+        }
+    }
+
+    /// The same for the renamed piece a suppressed join split off, whose name the join keeps in a
+    /// list of its own (#30840, #40709).
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_joins_piece_is_refused() {
+        let mut s = Session::default();
+        let block = |at: [i32; 3], operation: &str| json!({"length": 10, "width": 10, "height": 10, "corner": at, "operation": operation});
+        let mut a = block([0, 0, 0], "new");
+        a["body_name"] = json!("A");
+        run(&mut s, "solid.box", a);
+        // It touches A along one edge alone, so it stays a piece of its own.
+        let mut join = block([10, 10, 0], "join");
+        join["targets"] = json!(["A"]);
+        join["name"] = json!("Join");
+        run(&mut s, "solid.box", join);
+        run(&mut s, "body.rename", json!({"body": "A (1)", "name": "Lid"}));
+        let mut q = block([50, 0, 0], "new");
+        q["body_name"] = json!("Q");
+        run(&mut s, "solid.box", q);
+        run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": true}));
+        assert_eq!(names(&s), ["A", "Q"]);
+        let error = s.execute("body.rename", &json!({"body": "Q", "name": "Lid"})).unwrap_err().to_string();
+        assert!(error.contains("`Lid`") && error.contains("`Join`"), "{error}");
+        run(&mut s, "body.rename", json!({"bodies": ["Q"], "name": "Lid"}));
+        run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": false}));
+        assert_eq!(names(&s), ["A", "Lid", "Lid (2)"]);
     }
 
     /// The Rename in the browser sends a list of one (`bodies`): it takes the removed body's name

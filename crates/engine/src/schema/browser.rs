@@ -1669,7 +1669,8 @@ pub struct BodyRenameParams {
     #[schemars(with = "BodyNames")]
     pub bodies: Option<BodyNames>,
     /// The new name, 1 to 128 characters once surrounding spaces are cut, without control
-    /// characters; no other body may have it.
+    /// characters; no other body may have it, nor one that is not built now because its feature is
+    /// suppressed, after the history marker or failing. With `bodies`, each takes the next free number.
     #[serde(default, deserialize_with = "some_new_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NewName")]
     pub name: Option<NewName>,
