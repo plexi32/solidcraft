@@ -5355,3 +5355,260 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
+
+/// A 10 mm cube to move and a rail turned 30 degrees about Z, with Translate set to a picked
+/// direction. Returns the rail's long edge, which runs along (cos 30, sin 30, 0).
+fn along_a_rail() -> (crate::scenario::Harness, Sel) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Slide"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 4, "height": 4, "corner": [100, 0, 0], "body_name": "Rail"})).unwrap();
+    h.app.run("solid.move", json!({"bodies": ["Rail"], "origin": [100, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"})).unwrap();
+    h.settle();
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    // The bottom edge from (100, 0, 0), 40 mm long: its middle is 20 mm along it.
+    let middle = Vec3::new(100.0 + 20.0 * cos, 20.0 * sin, 0.0);
+    let edge = crate::dialogs::edge_sel(&h.app.session, middle).unwrap();
+    assert!(matches!(&edge, Sel::Edge { body, .. } if body == "Rail"), "{edge:?}");
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![Sel::Body { name: "Slide".into() }];
+    switch_direction(&h.app, &mut d, true);
+    h.app.dialog = Some(d);
+    (h, edge)
+}
+
+fn type_distance(d: &mut Dialog, text: &str) {
+    let (label, _, value) = d.primary().unwrap();
+    assert_eq!(label, "Distance");
+    *value = text.into();
+}
+
+/// 20 mm along the rail is (17.320508, 10, 0) mm, one way or the other as the edge runs, and a
+/// negative distance is the opposite of a positive one.
+#[test]
+fn translate_goes_the_typed_distance_along_a_picked_edge() {
+    let mut mins = Vec::new();
+    for typed in ["20 mm", "-20 mm"] {
+        let (mut h, edge) = along_a_rail();
+        let mut d = h.app.dialog.clone().unwrap();
+        assert_eq!(d.active, 1, "the next click picks the direction");
+        d.inputs[1].items = vec![edge];
+        type_distance(&mut d, typed);
+        apply_rotate(&mut h, &d);
+        let (min, max) = world_bounds(&h, "Slide");
+        near(max - min, Vec3::new(10.0, 10.0, 10.0));
+        near(Vec3::new(min.x.abs(), min.y.abs(), min.z), Vec3::new(17.320508, 10.0, 0.0));
+        assert!(min.x * min.y > 0.0, "along the rail, not across it: {min:?}");
+        mins.push(min);
+    }
+    near(mins[0] + mins[1], Vec3::ZERO);
+}
+
+/// A parameter typed as the distance still drives the move after OK.
+#[test]
+fn a_parameter_drives_a_move_along_a_picked_edge() {
+    let (mut h, edge) = along_a_rail();
+    h.app.run("parameters.add", json!({"name": "travel", "expression": "20 mm"})).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![edge];
+    type_distance(&mut d, "travel");
+    apply_rotate(&mut h, &d);
+    assert!((world_bounds(&h, "Slide").0.len() - 20.0).abs() < 1e-5);
+    h.app.run("parameters.change", json!({"name": "travel", "expression": "50 mm"})).unwrap();
+    h.settle();
+    let min = world_bounds(&h, "Slide").0;
+    near(Vec3::new(min.x.abs(), min.y.abs(), min.z), Vec3::new(43.301270, 25.0, 0.0));
+}
+
+/// Nothing moves before a direction is picked. Then one arrow runs along it, and a drag counts
+/// only what lies along it.
+#[test]
+fn a_picked_direction_shows_one_arrow_that_drags_the_distance() {
+    let (h, edge) = along_a_rail();
+    let mut d = h.app.dialog.clone().unwrap();
+    type_distance(&mut d, "20 mm");
+    assert!(triad(&h.app, &d).is_none());
+    assert!(params(&h.app, &d).is_err(), "a distance alone has no direction");
+    d.inputs[1].items = vec![edge];
+    type_distance(&mut d, "0 mm");
+    let t = triad(&h.app, &d).unwrap();
+    assert_eq!((t.axes, t.rotate), ([true, false, false], false));
+    near(t.center, Vec3::new(5.0, 5.0, 5.0));
+    let along = t.frame[0];
+    let grid = solidcraft_engine::view::GridDrawContext::default();
+    let g = Drag { handle: gizmo::Handle::Axis(0), change: Change::Translate(along * 15.0 + t.frame[1] * 7.0), started: true, done: true };
+    drag(&h.app, &mut d, g, grid);
+    assert_eq!(d.primary().map(|p| p.2.clone()), Some("15 mm".into()));
+    near(triad(&h.app, &d).unwrap().center, Vec3::new(5.0, 5.0, 5.0) + along * 15.0);
+}
+
+/// A change of Direction or Move Type keeps the move made so far and starts the distance over.
+#[test]
+fn changing_the_direction_or_type_keeps_the_move_along_a_picked_edge() {
+    for free in [false, true] {
+        let (mut h, edge) = along_a_rail();
+        let mut d = h.app.dialog.clone().unwrap();
+        d.inputs[1].items = vec![edge];
+        type_distance(&mut d, "20 mm");
+        if free {
+            switch_type(&h.app, &mut d, FREE);
+        } else {
+            switch_direction(&h.app, &mut d, false);
+        }
+        assert!(!along_picked(&d.kind, &d.inputs));
+        let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
+        assert_eq!(x, "0 mm");
+        apply_rotate(&mut h, &d);
+        assert!((world_bounds(&h, "Slide").0.len() - 20.0).abs() < 1e-5, "free: {free}");
+    }
+}
+
+/// A flat face gives the direction square to it, out of its body: each side of the turned rail
+/// slides the cube its own way. Rotate's Axis still takes no flat face.
+#[test]
+fn translate_goes_square_to_a_picked_flat_face_out_of_its_body() {
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let (long, across) = (Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0));
+    let middle = Vec3::new(100.0, 0.0, 2.0) + long * 20.0;
+    for (at, out) in [(middle, across * -1.0), (middle + across * 4.0, across), (middle + across * 2.0 + Vec3::Z * 2.0, Vec3::Z)] {
+        let (mut h, _) = along_a_rail();
+        let face = crate::dialogs::face_sel(&h.app.session, at).unwrap();
+        let Sel::Face { body, index, point } = &face else { panic!("no face at {at:?}") };
+        assert_eq!(body, "Rail");
+        let hit = crate::viewport::Hit::Face { body: body.clone(), index: *index, point: *point };
+        let mut d = h.app.dialog.clone().unwrap();
+        assert_eq!(d.candidate(&h.app.session, &hit), Some(face.clone()), "a click on the face picks it");
+        let mut turn = d.clone();
+        switch_type(&h.app, &mut turn, ROTATE);
+        turn.active = 1;
+        assert_eq!(turn.candidate(&h.app.session, &hit), None, "a flat face has no axis to turn about");
+        d.inputs[1].items = vec![face];
+        type_distance(&mut d, "20 mm");
+        near(triad(&h.app, &d).unwrap().frame[0], out);
+        apply_rotate(&mut h, &d);
+        near(world_bounds(&h, "Slide").0, out * 20.0);
+    }
+}
+
+/// A flat face of the moved body itself, picked after a turn, points where the turn put it.
+#[test]
+fn a_flat_face_of_the_turned_body_gives_its_turned_direction() {
+    let (mut h, _) = along_a_rail();
+    let mut d = h.app.dialog.clone().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!("not a move") };
+    *angle = "90 deg".into();
+    switch_direction(&h.app, &mut d, true);
+    // The cube's +X side: a quarter turn about Z points it along +Y.
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 5.0, 5.0)).unwrap()];
+    type_distance(&mut d, "20 mm");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Slide").0, Vec3::new(-10.0, 20.0, 0.0));
+}
+
+/// A component moves along a picked direction by its placement: 12 mm along the world Y axis.
+#[test]
+fn a_component_moves_along_a_picked_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "A", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Part"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let id = h.app.session.doc.occurrences.iter().map(|o| o.id).next().unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![id] }];
+    let before = world_bounds(&h, "Part").0;
+    switch_direction(&h.app, &mut d, true);
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    type_distance(&mut d, "12 mm");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Part").0 - before, Vec3::new(0.0, 12.0, 0.0));
+}
+
+/// Turns the picked bodies or component a quarter turn about the world Z axis, then sets Translate
+/// to a picked direction.
+fn turned_then_along(h: &crate::scenario::Harness) -> Dialog {
+    let mut d = h.app.dialog.clone().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!("not a move") };
+    *angle = "90 deg".into();
+    switch_direction(&h.app, &mut d, true);
+    d
+}
+
+/// After a turn in the same Move, a parameter typed as the distance still drives the translation,
+/// also when the Direction or the Move Type changes once more. The turn stays.
+#[test]
+fn a_parameter_still_drives_a_picked_direction_after_a_turn_or_a_change_of_type() {
+    let world_y = || Sel::Axis { name: "Y".into(), feature: None };
+    for turned in [false, true] {
+        for change in ["none", "world", "free"] {
+            let (mut h, _) = along_a_rail();
+            h.app.run("parameters.add", json!({"name": "travel", "expression": "20 mm"})).unwrap();
+            let mut d = if turned { turned_then_along(&h) } else { h.app.dialog.clone().unwrap() };
+            d.inputs[1].items = vec![world_y()];
+            type_distance(&mut d, "travel");
+            match change {
+                "world" => switch_direction(&h.app, &mut d, false),
+                "free" => switch_type(&h.app, &mut d, FREE),
+                _ => {}
+            }
+            apply_rotate(&mut h, &d);
+            let x = if turned { -10.0 } else { 0.0 };
+            near(world_bounds(&h, "Slide").0, Vec3::new(x, 20.0, 0.0));
+            h.app.run("parameters.change", json!({"name": "travel", "expression": "50 mm"})).unwrap();
+            h.settle();
+            let (min, max) = world_bounds(&h, "Slide");
+            near(min, Vec3::new(x, 50.0, 0.0));
+            near(max - min, Vec3::new(10.0, 10.0, 10.0));
+        }
+    }
+}
+
+/// A distance with no direction picked is refused by OK, also after an earlier turn, which OK would
+/// otherwise make alone. The preview keeps showing the turn. With no distance, OK makes the turn.
+#[test]
+fn a_distance_without_a_direction_is_refused_after_an_earlier_turn() {
+    let (mut h, _) = along_a_rail();
+    let mut d = turned_then_along(&h);
+    type_distance(&mut d, "20 mm");
+    let refused = crate::dialogs::apply_commands(&h.app, &d).unwrap_err();
+    assert_eq!(refused, solidcraft_ui_text::tr_by_id("move.direction_needed"));
+    assert_eq!(crate::dialogs::preview_commands(&h.app, &d).unwrap().len(), 1);
+    type_distance(&mut d, "0 mm");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Slide").0, Vec3::new(-10.0, 0.0, 0.0));
+}
+
+/// A component's own origin axis turns with the component: after a quarter turn about Z its X axis
+/// points along the world's Y. A parameter as the distance drives the component too.
+#[test]
+fn a_moved_components_origin_axis_points_where_the_turn_put_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "travel", "expression": "12 mm"})).unwrap();
+    h.app.run("component.create", json!({"name": "A", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Part"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let id = h.app.session.doc.occurrences.iter().map(|o| o.id).next().unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![id] }];
+    h.app.dialog = Some(d);
+    let mut d = turned_then_along(&h);
+    d.inputs[1].items = vec![Sel::Axis { name: solidcraft_engine::origins::key(&[id], "X"), feature: None }];
+    type_distance(&mut d, "travel");
+    near(triad(&h.app, &d).unwrap().frame[0], Vec3::Y);
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Part").0, Vec3::new(-5.0, 12.0, 0.0));
+    h.app.run("parameters.change", json!({"name": "travel", "expression": "30 mm"})).unwrap();
+    h.settle();
+    near(world_bounds(&h, "Part").0, Vec3::new(-5.0, 30.0, 0.0));
+}
