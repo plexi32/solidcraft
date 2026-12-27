@@ -1191,6 +1191,11 @@ fn a_refused_drive_in_a_floating_locked_import_stores_nothing() {
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-50, 0, 0]}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "occurrence.ground", json!({"occurrence": "Mine:1", "grounded": true}));
+    // A joint that reaches something grounded: without one, the solver holds the first joint's part.
+    run(&mut s, "component.create", json!({"name": "Lid"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-50, 0, 5]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Mine:1", "b": "Lid:1", "name": "Hinge"}));
     run(&mut s, "file.insert_step", json!({"path": path}));
     run(&mut s, "occurrence.ground", json!({"occurrence": "rig:1", "grounded": false}));
     let side = |occurrence: &str, x: f64| json!({"occurrence": occurrence, "point": [x, 50, 5], "z": [0, 0, 1]});
