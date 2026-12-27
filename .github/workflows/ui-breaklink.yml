@@ -1,0 +1,62 @@
+# Only on this fork's test branch, never for upstream: the repository checks, and the ui-egui tests
+# and Clippy on GitHub's standard 16 GB runners, where the full CI runs out of memory.
+name: Break Link test, change against main
+on:
+  push:
+    branches: ["ci-small/**"]
+permissions:
+  contents: read
+concurrency:
+  group: ui-breaklink-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "8388608"
+  SOLIDCRAFT_GPU: software
+  SOLIDCRAFT_REQUIRE_GPU: "1"
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: With the change
+            ref: ''
+          - name: Plain main
+            ref: baf3119962b838cc53d528d388bc6b7c65f41b57
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+          free -g; df -h /
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      - name: The test alone, 40 times, then beside its neighbours, 10 times
+        run: |
+          T='test(break_link_runs_off_thread_with_relative_link_and_matches_window_run)'
+          a=0; b=0
+          cargo nextest run -p solidcraft-ui-egui --lib --cargo-profile ci --locked --no-fail-fast --retries 0 --stress-count 40 -E "$T" || a=$?
+          cargo nextest run -p solidcraft-ui-egui --lib --cargo-profile ci --locked --no-fail-fast --retries 0 --stress-count 10 -E 'test(control_job::tests::)' || b=$?
+          echo "alone: exit $a, beside others: exit $b"
+          test "$a$b" = 00
