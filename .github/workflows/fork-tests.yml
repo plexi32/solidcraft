@@ -1,0 +1,48 @@
+# Test branches of this fork only, never part of a pull request: the tests of a few crates, small
+# enough for GitHub's standard runners (16 GB), one crate per job.
+name: Fork crate tests
+on:
+  push:
+    branches: ["ci-small/**"]
+permissions:
+  contents: read
+concurrency:
+  group: fork-crate-tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  RUST_MIN_STACK: "8388608"
+jobs:
+  tests:
+    name: ${{ matrix.crate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [solidcraft-engine]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 24G /swap-tests && sudo chmod 600 /swap-tests
+          sudo mkswap /swap-tests && sudo swapon /swap-tests
+          free -g; df -h /
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      - name: Build the library's tests
+        run: cargo nextest run --cargo-profile ci --locked -p ${{ matrix.crate }} --lib --no-run --build-jobs 2
+      - name: Run the library's tests
+        id: lib
+        run: cargo nextest run --cargo-profile ci --profile ci --locked -p ${{ matrix.crate }} --lib --no-fail-fast
+      - name: Build and run the other tests
+        if: ${{ !cancelled() && steps.lib.conclusion != 'skipped' }}
+        run: cargo nextest run --cargo-profile ci --profile ci --locked -p ${{ matrix.crate }} --bins --tests -E 'not kind(lib)' --build-jobs 1 --no-fail-fast --no-tests=pass
+      - name: Memory and disk
+        if: always()
+        run: free -g; df -h /
