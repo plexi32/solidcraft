@@ -1,0 +1,56 @@
+# Only on this fork's test branch, never for upstream: the engine and kernel tests on GitHub's
+# standard 16 GB runners, where the full CI runs out of memory. Two compiles at a time, with swap.
+name: Engine tests (small runner)
+on:
+  push:
+    branches: ["ci-small/**"]
+permissions:
+  contents: read
+concurrency:
+  group: engine-small-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "8388608"
+  SOLIDCRAFT_GPU: software
+  SOLIDCRAFT_REQUIRE_GPU: "1"
+jobs:
+  replay:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Example with the fix, fix: "yes"}
+          - {name: Example on main, fix: "no"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+          free -g; df -h /
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - if: matrix.fix == 'no'
+        run: git checkout HEAD~2 -- crates/sketch/src/profiles.rs
+      - run: cargo build --profile ci --locked -p solidcraft-cli --bin solidcraft-cli
+      - name: Replay
+        run: |
+          echo '{"commands": [{"command": "sketch.create", "params": {"plane": "XY", "name": "S"}}, {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}}, {"command": "sketch.line", "params": {"points": [[10, 0], [10, 6]]}}, {"command": "sketch.finish", "params": {}}, {"command": "solid.extrude", "params": {"sketch": "S", "profiles": [0], "distance": 5, "name": "F"}}]}' > a.json
+          echo '{"commands": [{"command": "sketch.create", "params": {"plane": "XY", "name": "S"}}, {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}}, {"command": "sketch.line", "params": {"points": [[10, 0], [10, 6]]}}, {"command": "sketch.finish", "params": {}}, {"command": "solid.extrude", "params": {"sketch": "S", "profiles": [0], "distance": 5, "name": "F"}}, {"command": "sketch.edit", "params": {"sketch": "S"}}, {"command": "sketch.line", "params": {"points": [[7, 0], [10, 3]]}}, {"command": "sketch.finish", "params": {}}]}' > b.json
+          for n in a b; do echo "== $n"; ./target/ci/solidcraft-cli run $n.json 2>&1 | grep -v '^ *[]}{[],*$' | tail -60 || true; done
