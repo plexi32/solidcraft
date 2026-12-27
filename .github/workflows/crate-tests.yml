@@ -28,7 +28,7 @@ jobs:
         include:
           - name: New tests without the fixes
             kind: tests
-            args: -p solidcraft-engine --lib -E test(/a_refused_drive_in_a_floating_locked_import|a_locked_import_with_imports_inside|a_joint_between_two_parts_of_a_locked_import/)
+            args: -p solidcraft-engine --lib -E test(/a_refused_drive_in_a_floating_locked_import|a_locked_import_with_imports_inside|a_joint_between_two_parts_of_a_locked_import|diag_refused_drive_variants/)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
