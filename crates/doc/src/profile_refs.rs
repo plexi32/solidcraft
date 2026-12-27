@@ -2600,6 +2600,21 @@ mod tests {
         assert!(crate::select_profiles(&whole, &few).is_err());
     }
 
+    /// A square saved with a line lying on its right side. Another line then cuts a corner off, so
+    /// the square's outline has a curve it did not have. The rest of it is kept, with a note: it is
+    /// not a crumb between two drawings of one outline, which is left out without one.
+    #[test]
+    fn an_outline_with_one_side_drawn_twice_is_kept_when_a_new_line_cuts_it() {
+        let ss = solved_square(&[("twin", [10., 0., 10., 6.]), ("new", [7., 0., 10., 3.])]);
+        let saved: Vec<String> = ["a", "b", "twin", "c", "d"].map(String::from).to_vec();
+        let sel = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
+        let (indices, notes) = profile_selection_indices_lenient(&ss, &sel).unwrap();
+        let area: f64 = indices.iter().map(|index| ss.profiles[*index].area).sum();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // The whole square of 10 x 10: both parts the new line cuts it into.
+        assert!((area - 100.0).abs() < 1e-9, "{area}: {notes:?}");
+    }
+
     #[test]
     fn a_loop_whose_curves_are_all_deleted_is_left_out_only_when_evaluating() {
         let square = || vec!["a".to_string(), "b".into(), "c".into(), "d".into()];
