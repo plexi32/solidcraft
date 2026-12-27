@@ -1,0 +1,66 @@
+# Only on this fork's throwaway test branch, never for upstream: the section tests on GitHub's
+# standard 16 GB runners. The build runs in a memory-capped group with swap, so that it slows
+# down instead of starving the runner.
+name: Section tests (small runner)
+on:
+  push:
+    branches: ["ci-small/section-follow"]
+permissions:
+  contents: read
+concurrency:
+  group: section-small-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_PROFILE_CI_OPT_LEVEL: "0"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "16777216"
+  SOLIDCRAFT_GPU: software
+  SOLIDCRAFT_REQUIRE_GPU: "1"
+jobs:
+  test:
+    name: ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: solidcraft-engine
+            new: attached_section_follows_flat_faces_that_have_no_construction_plane
+          - package: solidcraft-ui-egui
+            new: section_follow_takes_the_picked_face_of_a_shelled_part_and_saves
+    env:
+      PACKAGE: ${{ matrix.package }}
+      NEW_TEST: ${{ matrix.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 24G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+          free -g; df -h /
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      - name: Build the tests, memory capped
+        run: |
+          sudo --preserve-env systemd-run --scope -p MemoryMax=12G -p MemorySwapMax=infinity -p CPUWeight=20 \
+            --uid="$(id -u)" --gid="$(id -g)" env PATH="$PATH" HOME="$HOME" \
+            cargo nextest run -p "$PACKAGE" --lib --cargo-profile ci --locked --no-run
+          free -g; df -h /
+      - name: The new test
+        run: cargo nextest run -p "$PACKAGE" --lib --cargo-profile ci --locked --profile ci -E "test(/$NEW_TEST\$/)"
+      - name: Every section test
+        if: ${{ !cancelled() }}
+        run: cargo nextest run -p "$PACKAGE" --lib --cargo-profile ci --locked --profile ci -E 'test(/(^|[^r])section/)'
