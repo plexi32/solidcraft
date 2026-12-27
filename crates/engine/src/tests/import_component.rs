@@ -1179,6 +1179,63 @@ fn a_joint_between_two_parts_of_a_locked_import_says_what_to_unlock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A refused drive of a joint in a locked import that nothing grounded holds stores nothing, as any
+/// drive of a floating chain does, and names the lock: grounding a part would not free it. Here the
+/// joint doesn't hold before the drive either, so no loop opens to stop it.
+#[test]
+fn a_refused_drive_in_a_floating_locked_import_stores_nothing() {
+    let dir = temp_dir("locked-afloat");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mine"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Mine:1", "grounded": true}));
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "rig:1", "grounded": false}));
+    let side = |occurrence: &str, x: f64| json!({"occurrence": occurrence, "point": [x, 50, 5], "z": [0, 0, 1]});
+    let made =
+        run(&mut s, "joint.create", json!({"type": "slider", "name": "Slide", "flip": true, "a": side("Base-1", 80.0), "b": side("Pin-3", 90.0)}));
+    assert!(made["conflicts"].as_array().is_some_and(|c| !c.is_empty()), "the joint doesn't hold: {made}");
+    let before = s.doc.to_json();
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 7}));
+    assert_eq!(driven["moved"], json!(false), "{driven}");
+    assert!(driven["reason"].as_str().is_some_and(|r| r.contains("Base-1 and Pin-3 are locked together in rig")), "{driven}");
+    assert!(driven["unconnected"].is_null() && driven["stopped_by_loop"].is_null(), "{driven}");
+    assert_eq!(driven["values"][0]["value"], json!(0.0), "{driven}");
+    assert!(s.doc.to_json() == before, "a refused drive changed the design");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With other imports inside the locked one, Unlock Contents refuses it until they are unlocked:
+/// the message lists them in the order that works.
+#[test]
+fn a_locked_import_with_imports_inside_says_which_to_unlock_first() {
+    let dir = temp_dir("locked-nested");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let (base, pin) = (occurrence_named(&s, "Base-1"), occurrence_named(&s, "Pin-3"));
+    for (inside, name) in [("rig", "Middle"), ("Middle", "Inner")] {
+        run(&mut s, "component.activate", json!({"component": inside}));
+        run(&mut s, "file.insert_step", json!({"path": path, "name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert!(s.execute("component.unlock", &json!({"component": "rig"})).is_err(), "the imports inside come first");
+
+    let made = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": base, "b": pin, "name": "Turn"}));
+    let why = made["warnings"][0].as_str().unwrap_or_default();
+    let order = why.rsplit_once(": ").map(|(_, order)| order).unwrap_or_default();
+    assert_eq!(order, "Inner, Middle, rig", "{why}");
+    for name in order.split(", ") {
+        run(&mut s, "component.unlock", json!({"component": name}));
+    }
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": "30 deg"}));
+    assert!(driven["moved"] == json!(true) && driven["reason"].is_null(), "{driven}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The box around boxes.
 fn union(boxes: &[[i64; 6]]) -> [i64; 6] {
     let mut u = [i64::MAX, i64::MAX, i64::MAX, i64::MIN, i64::MIN, i64::MIN];
