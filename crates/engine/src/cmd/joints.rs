@@ -1034,8 +1034,7 @@ fn occurrence_name(s: &Session, id: u64) -> String {
 }
 
 /// Why driving joint `id` moves nothing whatever its values (`None`: it places what it joins),
-/// with the occurrence that is joined to nothing grounded when there is one: a drive then stores
-/// nothing.
+/// with the occurrence that is joined to nothing grounded when that is the reason.
 pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Option<(String, Option<String>)> {
     let j = s.doc.assembly.joints.iter().find(|j| j.id == id)?;
     // Its value carries through motion links to joints that may move (a suppressed dial too), but
@@ -1060,16 +1059,16 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
         let held = |o: u64| if o == 0 { "the root".to_string() } else { occurrence_name(s, o) };
         return Some((format!("both sides are held by grounded parts: {}, {}", held(j.a.occurrence), held(j.b.occurrence)), None));
     }
+    // Nor between two parts an import's rigid group holds together (#40329).
+    if let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence) {
+        return Some((why, None));
+    }
     // The solver places what it reaches from the root and grounded occurrences, and holds one of
     // each other joined group. A pair joined to nothing grounded is a floating chain however its
     // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
     // group, and the reply says which part is joined to nothing.
     let afloat = !sol.reaches_ground(top(j.a.occurrence)) && !sol.reaches_ground(top(j.b.occurrence));
     let name = occurrence_name(s, top(j.a.occurrence));
-    // Nor does a joint between two parts an import's rigid group holds together move anything (#40329).
-    if let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence) {
-        return Some((why, (afloat && !linked).then_some(name)));
-    }
     // Only a part inside another component can be unplaced and not `left_out`. For a joint between
     // top-level parts the walk over every placement is skipped: this runs for each joint asked about.
     let nested = || s.doc.occurrences.iter().any(|o| o.parent != 0 && j.a.occurrences().chain(j.b.occurrences()).any(|end| end == o.id));
@@ -3817,17 +3816,14 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         // The solver closes an import's rigid group as a loop. The lock is what stopped the drive,
         // and `reason` says so: no loop the user made did (#40329).
-        let locked = s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some();
-        if !out.moved && locked {
+        if !out.moved && out.stopped_by_loop.is_some() && s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some() {
             out.stopped_by_loop = None;
         }
         out.requested = Some(named_value_list(j, &requested));
         if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
             out.reason = Some(why);
-            let refused = unconnected.is_some();
-            // Grounding a part would not free two that are locked together: only the lock is named.
-            out.unconnected = unconnected.filter(|_| !locked);
-            if refused {
+            out.unconnected = unconnected;
+            if out.unconnected.is_some() {
                 // A refused drive did not reach a limit, even if asked to go past one.
                 return reply(cmd, out);
             }
@@ -5903,7 +5899,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let groups = if rows.needs_groups() || want_summary { filter::contents_groups(&s.doc) } else { Default::default() };
     let mut omitted = Omitted::default();
     let st = s.model.state();
-    let sol = joints::solve(&s.doc, &st);
+    // A quiet list leaves the degrees of freedom out: they are not worked out for it either.
+    let quiet = bool_(p, "quiet").unwrap_or(false);
+    let sol = solution(s, &BTreeMap::new(), if quiet { joints::Analysis::Conflicts } else { joints::Analysis::DegreesOfFreedom });
     let vals = active_joint_values(&s.doc);
     let placed = placed_assembly(&s.doc);
     let solved_ids = solved_joints(&placed);
