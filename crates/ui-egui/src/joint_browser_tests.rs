@@ -1172,6 +1172,27 @@ mod delete {
         assert_eq!(h.app.messages.iter().filter(|m| m.text.contains("locked together")).count(), 1);
     }
 
+    // TEMP-PICTURE
+    #[test]
+    fn joint_locked_status_picture() {
+        let dir = std::env::var("LOCKED_JOINT_PICTURE").unwrap();
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280.0, "height": 720.0}));
+        h.app.home.open = false;
+        h.app.run("file.insert_step", json!({"path": format!("{dir}/hinge.step")})).unwrap();
+        h.frames(5);
+        h.app.run("joint.create", json!({"type": "revolute", "name": "Turn", "flip": true, "a": {"occurrence": "LeafA:1", "edge": [40, 10, 4]}, "b": {"occurrence": "LeafB:1", "edge": [40, 10, 4]}})).unwrap();
+        h.frames(3);
+        println!("STATUS {:?}", h.app.status);
+        h.picture().save(format!("{dir}/status-after.png")).unwrap();
+        let r = h.app.run("joint.drive", json!({"joint": "Turn", "value": "60 deg"}));
+        println!("DRIVE {r:?}");
+        h.frames(3);
+        println!("STATUS {:?}", h.app.status);
+        h.picture().save(format!("{dir}/status-drive.png")).unwrap();
+    }
+    // TEMP-END
+
     #[test]
     fn joint_delete_does_not_run_while_a_dialog_or_history_command_is_active() {
         let mut h = assembly();
