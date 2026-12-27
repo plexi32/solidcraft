@@ -29,12 +29,27 @@ jobs:
           - name: Document
             kind: tests
             args: -p solidcraft-doc --bins --tests
-          - name: Engine
+          - name: Engine 1 of 4
             kind: tests
-            args: -p solidcraft-engine --bins --tests
-          - name: Window
+            args: -p solidcraft-engine --bins --tests --partition hash:1/4
+          - name: Engine 2 of 4
             kind: tests
-            args: -p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source --bins --tests
+            args: -p solidcraft-engine --bins --tests --partition hash:2/4
+          - name: Engine 3 of 4
+            kind: tests
+            args: -p solidcraft-engine --bins --tests --partition hash:3/4
+          - name: Engine 4 of 4
+            kind: tests
+            args: -p solidcraft-engine --bins --tests --partition hash:4/4
+          - name: Window 1 of 3
+            kind: tests
+            args: -p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source --bins --tests --partition hash:1/3
+          - name: Window 2 of 3
+            kind: tests
+            args: -p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source --bins --tests --partition hash:2/3
+          - name: Window 3 of 3
+            kind: tests
+            args: -p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source --bins --tests --partition hash:3/3
           - name: Clippy
             kind: clippy
             args: -p solidcraft-doc -p solidcraft-engine -p solidcraft-ui-egui
