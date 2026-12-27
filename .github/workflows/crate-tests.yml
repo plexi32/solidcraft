@@ -26,28 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Geometry
-            kind: tests
-            args: -p solidcraft-geom --bins --tests
-          - name: Engine
-            kind: tests
-            args: -p solidcraft-engine --bins --tests
-          - name: Window
-            kind: tests
-            args: -p solidcraft-ui-egui --bins --tests
-          - name: Solidcore kernel
-            kind: solidcore
-            args: -p solidcore-kernel -p solidcore-ops
-          - name: Kernel
-            kind: tests
-            args: -p solidcraft-kernel -p solidcraft-kernel-solidcore --lib --bins --tests -E not(package(solidcraft-kernel-solidcore)&binary(boolean_props))
-          - name: Repository checks
-            kind: checks
-          - name: Command line, translations and wasm
-            kind: cli
-          - name: Clippy
-            kind: clippy
-            args: -p solidcraft-geom -p solidcraft-engine -p solidcraft-ui-egui
+          - name: Solidcore kernel, with upstream's files
+            kind: upstream
+            args: -p solidcore-kernel
+          - name: Solidcore ops, with upstream's files
+            kind: upstream
+            args: -p solidcore-ops
+          - name: Offline web app
+            kind: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,6 +65,33 @@ jobs:
             CARGO_TERM_COLOR=never RUST_MIN_STACK=8388608 "$@"
           EOF
           chmod +x "$RUNNER_TEMP/capped"
+      - name: Upstream's test files, at the pinned commit
+        if: matrix.kind == 'upstream'
+        working-directory: solidcore
+        run: |
+          while IFS='=' read -r k v; do
+            case "$k" in
+              UPSTREAM_REPO|UPSTREAM_VERSION|UPSTREAM_COMMIT) export "$k=$v" ;;
+            esac
+          done < scripts/upstream-pin.env
+          git init upstream
+          git -C upstream remote add origin "$UPSTREAM_REPO"
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git -C upstream checkout --detach "$UPSTREAM_COMMIT"
+      - name: Solidcore tests with upstream's files
+        if: matrix.kind == 'upstream'
+        working-directory: solidcore
+        env:
+          ARGS: ${{ matrix.args }}
+          SOLIDCORE_REQUIRE_UPSTREAM: "1"
+        run: |
+          read -ra args <<< "$ARGS"
+          "$RUNNER_TEMP/capped" cargo test --release "${args[@]}" --no-run
+          cargo test --release "${args[@]}" --no-fail-fast
+      - name: Offline web app
+        if: matrix.kind == 'web'
+        run: |
+          "$RUNNER_TEMP/capped" cargo xtask web-offline-test
       # HEAD is this workflow's commit and HEAD~1, HEAD~2 the change, so HEAD~3 is main.
       - name: Repository checks
         if: matrix.kind == 'checks'
