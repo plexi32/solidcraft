@@ -1,0 +1,98 @@
+# Only on this fork's test branch, never for upstream: the checks of `cargo xtask ci` besides the
+# engine tests, and before/after pictures, on GitHub's standard 16 GB runners.
+name: Checks and pictures (small runner)
+on:
+  push:
+    branches: ["ci-small/40709"]
+permissions:
+  contents: read
+concurrency:
+  group: crate-checks-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "8388608"
+  SOLIDCRAFT_GPU: software
+  SOLIDCRAFT_REQUIRE_GPU: "1"
+  BASE: 58c8a69ee3
+jobs:
+  run:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Repository checks, kind: checks}
+          - {name: Clippy workspace, kind: clippy}
+          - {name: Pictures, kind: pictures}
+    steps:
+      # The two commits of the change, the test commits, and the main commit they start from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 6, persist-credentials: false}
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+      - name: Install a software Vulkan driver and the desktop libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libasound2-dev libxkbcommon-dev \
+            libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with: {components: "clippy, rustfmt", targets: wasm32-unknown-unknown}
+      # Memory is capped, so a build swaps instead of starving the runner, which then loses contact.
+      - name: Memory cap for builds
+        run: |
+          cat > "$RUNNER_TEMP/capped" <<'EOS'
+          #!/bin/bash
+          exec sudo systemd-run --scope -q -p MemoryHigh=12G -p MemoryMax=13G --uid="$(id -u)" --gid="$(id -g)" \
+            env HOME="$HOME" PATH="$PATH" CARGO_INCREMENTAL=0 CARGO_PROFILE_CI_DEBUG=0 CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+            CARGO_TERM_COLOR=never RUST_MIN_STACK=8388608 "$@"
+          EOS
+          chmod +x "$RUNNER_TEMP/capped"
+      - name: Repository checks, each reported
+        if: matrix.kind == 'checks'
+        run: |
+          failed=""
+          check() { echo "::group::$*"; if "$@"; then echo "::endgroup::"; echo "passed: $*"; else echo "::endgroup::"; echo "::error::failed: $*"; failed=1; fi; }
+          check git diff --check "$BASE" HEAD~1
+          check cargo fmt --all -- --check
+          for c in "licences --check" assets icons lists skills layers package-includes ui-containers ui-modules mesh-decisions app-geometry maths-copies raw-files ui-text-ids "i18n --check --no-registry"; do
+            check cargo xtask $c; done
+          check bash scripts/test-format-pending.sh
+          check "$RUNNER_TEMP/capped" cargo xtask wasm
+          check "$RUNNER_TEMP/capped" cargo xtask shared
+          check "$RUNNER_TEMP/capped" cargo xtask web-offline-test
+          git status --short
+          test -z "$failed"
+      - name: Clippy
+        if: matrix.kind == 'clippy'
+        run: '"$RUNNER_TEMP/capped" cargo clippy --workspace --all-targets --profile ci --locked -- -D warnings'
+      # The same steps with the change, then with main's engine source.
+      - name: Pictures and the issue's design, with the change and without
+        if: matrix.kind == 'pictures'
+        run: |
+          mkdir -p out; failed=""
+          shots() {
+            for n in r709_start r709; do
+              timeout 300 target/ci/solidcraft-cli snapshot .github/r709/$n.json --out out/$n-$1.png --width 1000 --height 640 --no-axes --labels bodies > out/$n-$1.log 2>&1 || echo "$n-$1 exit $?"; done
+            for n in issue-body issue-bodies; do
+              timeout 300 target/ci/solidcraft-cli run .github/r709/$n.json --results > out/$n-$1.log 2>&1 || echo "$n-$1 exit $?"; done
+            tail -c 2500 out/*-$1.log
+          }
+          "$RUNNER_TEMP/capped" cargo build --profile ci --locked -p solidcraft-cli --bin solidcraft-cli
+          shots after
+          for c in "i18n --check --cli" "kernel-cases --coverage --cli"; do cargo xtask $c target/ci/solidcraft-cli && echo "passed: $c" || { echo "::error::failed: $c"; failed=1; }; done
+          git checkout "$BASE" -- crates/engine/src
+          "$RUNNER_TEMP/capped" cargo build --profile ci --locked -p solidcraft-cli --bin solidcraft-cli
+          shots before
+          test -z "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && matrix.kind == 'pictures'
+        with: {name: pictures, path: out}
