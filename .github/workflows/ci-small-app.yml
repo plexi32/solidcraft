@@ -1,0 +1,36 @@
+# Only on this fork's test branch, never for upstream: a Windows app to try by hand.
+name: Test app (small runner)
+on:
+  push:
+    branches: ["ci-small/**"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+jobs:
+  app:
+    name: Windows app
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Build
+        shell: bash
+        run: |
+          # a second go with one compile at a time, where two together run out of memory
+          cargo build -p solidcraft --profile ci --locked -j 3 || cargo build -p solidcraft --profile ci --locked -j 1
+          ls -la target/ci/solidcraft.exe
+          sha256sum target/ci/solidcraft.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-test-app
+          path: target/ci/solidcraft.exe
+          retention-days: 3
+      - name: Does it start
+        run: tools/windows-startup-smoke.ps1 -Exe target/ci/solidcraft.exe

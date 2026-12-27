@@ -4155,11 +4155,26 @@ pub fn pick_drawn_twice(profiles: &[Profile], ids: &[String]) -> Option<DrawnTwi
             .enumerate()
             .all(|(k, id)| want.contains(id.as_str()) || p.outer_alternates.get(k).into_iter().flatten().any(|c| want.contains(c.as_str())))
     };
+    // A crumb lies between the two drawings, so each of its curves runs beside another of them.
+    // An outline with one side drawn twice has sides that don't: it is no crumb, whatever new
+    // curve is on it now.
+    let between = |p: &Profile| {
+        let mut paired: HashSet<&str> = HashSet::new();
+        for (k, id) in p.outer_curves.iter().enumerate() {
+            let here = std::iter::once(id).chain(p.outer_alternates.get(k).into_iter().flatten()).map(String::as_str);
+            let here: HashSet<&str> = here.filter(|c| want.contains(c)).collect();
+            if here.len() > 1 {
+                paired.extend(here);
+            }
+        }
+        paired == want
+    };
     let beside: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && named(p)).collect();
     let mut whole = beside.iter().filter(|(_, p)| around(p));
     match (whole.next(), whole.next()) {
         (Some((i, _)), None) => Some(DrawnTwicePick::Profile(*i)),
-        (None, _) if !beside.is_empty() => Some(DrawnTwicePick::Crumb),
+        (None, _) if beside.iter().any(|(_, p)| between(p)) => Some(DrawnTwicePick::Crumb),
+        (None, _) if !beside.is_empty() => None,
         (None, _) => {
             let parts: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && around(p)).collect();
             let curves = |p: &Profile| p.outer_curves.iter().chain(p.outer_alternates.iter().flatten()).cloned().collect::<Vec<String>>();
