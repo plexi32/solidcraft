@@ -1,0 +1,69 @@
+# Only on this fork's test branch, never for upstream: some crates' tests on GitHub's
+# standard 16 GB runners, where the full CI runs out of memory. One compile at a time, with swap.
+name: Engine library tests (small runner)
+on:
+  push:
+    branches: ["ci-small/delete-face-engine-lib"]
+permissions:
+  contents: read
+concurrency:
+  group: crate-tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_BUILD_JOBS: "1"
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "8388608"
+  SOLIDCRAFT_GPU: software
+  SOLIDCRAFT_REQUIRE_GPU: "1"
+jobs:
+  test:
+    name: Engine library tests, kernel Delete Face tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+          free -g; df -h /
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      # Memory is capped, so a build swaps instead of starving the runner, which then loses contact.
+      - name: Memory cap for builds
+        run: |
+          cat > "$RUNNER_TEMP/capped" <<'EOF'
+          #!/bin/bash
+          exec sudo systemd-run --scope -q -p MemoryHigh=12G -p MemoryMax=13G --uid="$(id -u)" --gid="$(id -g)" \
+            env HOME="$HOME" PATH="$PATH" CARGO_INCREMENTAL=0 CARGO_PROFILE_CI_DEBUG=0 CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+            CARGO_TERM_COLOR=never RUST_MIN_STACK=8388608 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/capped"
+      - name: Build
+        run: |
+          "$RUNNER_TEMP/capped" cargo nextest run -p solidcraft-kernel-solidcore --lib --cargo-profile ci --locked --no-run
+          "$RUNNER_TEMP/capped" cargo nextest run -p solidcraft-engine --lib --cargo-profile ci --locked --no-run
+          free -g; df -h /
+      - name: Kernel Delete Face tests
+        run: cargo nextest run -p solidcraft-kernel-solidcore --lib --cargo-profile ci --locked --profile ci --ignore-default-filter --no-fail-fast -E 'test(/delete_face/)'
+      - name: Engine library tests
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          cargo nextest run -p solidcraft-engine --lib --cargo-profile ci --locked --profile ci --ignore-default-filter --no-fail-fast || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          cargo xtask known-failing --junit target/nextest/ci/junit.xml --nextest-exit "$status"
