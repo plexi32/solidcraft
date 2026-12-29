@@ -164,6 +164,22 @@ fn point_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
     }
 }
 
+/// A fit point reference that may be left out, with the handler's message for anything else.
+fn optional_point_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    nullable(d, |v| match v {
+        Value::String(s) => Ok(s),
+        _ => refuse("`point` must be one of the spline's points"),
+    })
+}
+
+/// A tangent handle reference, with the handler's message for anything else.
+fn handle_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(s) => Ok(s),
+        _ => Err(serde::de::Error::custom("must be a tangent handle's point or its fit point")),
+    }
+}
+
 /// A curve id, with the handler's message for anything else.
 fn spline_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     match Value::deserialize(d)? {
@@ -185,13 +201,18 @@ pub struct SplineControlPolygonParams {
     pub sketch: Option<SketchRef>,
 }
 
-/// Give a fit point spline a tangent handle at each fit point, where the curve already runs.
+/// Give a fit point spline a tangent handle at each fit point that has none, or at one of them,
+/// where the curve already runs.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplineHandlesParams {
     /// The spline's curve id.
     #[serde(deserialize_with = "spline_id")]
     pub curve: String,
+    /// The one fit point to give a handle (default: every one that has none).
+    #[serde(default, deserialize_with = "optional_point_ref", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub point: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchRef")]
@@ -203,8 +224,39 @@ pub struct SplineHandlesParams {
 pub struct SplineHandlesResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
-    /// The handle point ids, in fit point order.
+    /// The ids of all the spline's handle points, in fit point order.
     pub handles: Vec<String>,
+    /// The sketch's solve: `{solved, dof}`.
+    pub sketch: Value,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Remove one tangent handle of a fit point spline: the curve bends smoothly through its fit point
+/// instead. The fit point and the other handles stay.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineRemoveHandleParams {
+    /// The spline's curve id.
+    #[serde(deserialize_with = "spline_id")]
+    pub curve: String,
+    /// The handle's point, or the fit point it belongs to.
+    #[serde(deserialize_with = "handle_ref")]
+    pub point: String,
+    /// The sketch (default: the one being edited).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+/// What `sketch.spline.remove_handle` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SplineRemoveHandleResult {
+    /// The spline's curve id (unchanged).
+    pub curve: String,
+    /// The id the handle point had.
+    pub handle: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -275,6 +327,11 @@ pub struct SplineInsertPointParams {
     #[serde(default, deserialize_with = "spline_end", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "spline_end_schema")]
     pub end: Option<SplineEnd>,
+    /// Whether the point gets a tangent handle (default: when the spline has any). Without one the
+    /// curve bends smoothly through it.
+    #[serde(default, deserialize_with = "wants_handle", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub handle: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchRef")]
@@ -302,6 +359,14 @@ fn spline_end<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SplineEnd>, D::E
         Some("start") => Ok(SplineEnd::Start),
         Some("end") => Ok(SplineEnd::End),
         _ => refuse("`end` must be start or end"),
+    })
+}
+
+/// `handle` as the handler reads it, with its message for anything but a boolean.
+fn wants_handle<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    nullable(d, |v| match v {
+        Value::Bool(b) => Ok(b),
+        _ => refuse("`handle` must be true or false"),
     })
 }
 

@@ -206,7 +206,7 @@ pub(super) fn drag_entity(
         let moved: Vec<usize> = path.points().collect();
         sk.natural_handle_splines()
             .into_iter()
-            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().any(|h| moved.contains(h))))
+            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().flatten().any(|h| moved.contains(h))))
             .collect()
     };
     // A turned spline's fit point carries its own tangent handle: both arms of its guide keep

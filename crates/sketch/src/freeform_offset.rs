@@ -909,7 +909,7 @@ mod tests {
         pts.push(pts[0]);
         let source =
             sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
-        sk.add_spline_handles(source).unwrap();
+        sk.add_spline_handles(source, None).unwrap();
         // The rounded handle positions in the report, before turning the fifth one.
         let positions = [
             (60., 8.),
@@ -924,6 +924,8 @@ mod tests {
             (55.83, -17.67),
         ];
         let CurveKind::Spline { handles, .. } = &sk.curves[source].kind else { panic!("fit spline") };
+        let handles: Vec<_> = handles.iter().copied().flatten().collect();
+        assert_eq!(handles.len(), positions.len());
         for (&handle, (x, y)) in handles.iter().zip(positions) {
             sk.points[handle].pos = Vec2::new(x, y);
         }

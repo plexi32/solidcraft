@@ -17,7 +17,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SplineReverseParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<SplineRemovePointParams>(), &["curve", "point", "sketch"]);
     let insert = input_schema_for::<SplineInsertPointParams>();
-    assert_keys(insert.clone(), &["at", "curve", "end", "sketch"]);
+    assert_keys(insert.clone(), &["at", "curve", "end", "handle", "sketch"]);
     // `curve` is required by the type, `at` by the transform: the handler's own message is what a
     // caller hears for a missing `at`, which is the message it gives for a point it cannot read.
     let mut required: Vec<&str> = insert.as_value()["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();

@@ -330,6 +330,84 @@ pub fn fit_beziers(points: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>> {
     }
 }
 
+/// The tangent at each of `points` (the derivative per unit chord length) of the cubic
+/// interpolation that keeps every tangent `held` gives. Curvature is continuous at the points
+/// without one, and an open curve's end without one is natural. A periodic curve repeats its
+/// first point as its last, takes one tangent fewer than points, and needs at least one held.
+pub fn fit_tangents(points: &[Vec2], held: &[Option<Vec2>], periodic: bool) -> Result<Vec<Vec2>> {
+    if !periodic {
+        return open_tangents(points, held);
+    }
+    check_periodic(points)?;
+    let n = points.len() - 1;
+    if held.len() != n {
+        return bad("a tangent slot is needed for each fit point");
+    }
+    let Some(start) = held.iter().position(Option::is_some) else {
+        return bad("a periodic curve needs a held tangent");
+    };
+    // Opened at a held tangent, which then holds both ends, the closed curve is an open one.
+    let around = |i: usize| (start + i) % n;
+    let p = (0..=n)
+        .map(|i| at(points, around(i)))
+        .collect::<Result<Vec<_>>>()?;
+    let h = (0..=n)
+        .map(|i| at(held, around(i)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut tangents = open_tangents(&p, &h)?;
+    tangents.truncate(n);
+    tangents.rotate_right(start);
+    Ok(tangents)
+}
+
+fn open_tangents(p: &[Vec2], held: &[Option<Vec2>]) -> Result<Vec<Vec2>> {
+    let n = p.len();
+    if n < 2 || n > MAX_CONTROLS || p.iter().any(|q| !finite(q)) {
+        return bad("invalid fit points");
+    }
+    if held.len() != n || held.iter().flatten().any(|t| !finite(t)) {
+        return bad("a finite tangent slot is needed for each fit point");
+    }
+    let mut chords = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let (a, b) = (at(p, i)?, at(p, i + 1)?);
+        let h = distance(a, b).max(1e-9);
+        if !h.is_finite() {
+            return bad("fit chord lengths are not finite");
+        }
+        chords.push((h, divided(b - a, h)));
+    }
+    // Forward elimination of `low * t[i-1] + 2 * t[i] + up * t[i+1] = rhs`, whose off-diagonal
+    // weights add up to one: every pivot is at least one.
+    let mut reduced: Vec<(f64, Vec2)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (low, diagonal, up, rhs) = if let Some(t) = at(held, i)? {
+            (0.0, 1.0, 0.0, t)
+        } else if i == 0 {
+            (0.0, 2.0, 1.0, at(&chords, 0)?.1 * 3.0)
+        } else if i + 1 == n {
+            (1.0, 2.0, 0.0, at(&chords, i - 1)?.1 * 3.0)
+        } else {
+            let ((h0, s0), (h1, s1)) = (at(&chords, i - 1)?, at(&chords, i)?);
+            let (low, up) = (h1 / (h0 + h1), h0 / (h0 + h1));
+            (low, 2.0, up, (s0 * low + s1 * up) * 3.0)
+        };
+        let (before, value) = reduced.last().copied().unwrap_or((0.0, Vec2::ZERO));
+        let pivot = diagonal - low * before;
+        reduced.push((up / pivot, divided(rhs - value * low, pivot)));
+    }
+    let mut tangents = vec![Vec2::ZERO; n];
+    let mut next = Vec2::ZERO;
+    for (slot, (up, value)) in tangents.iter_mut().zip(&reduced).rev() {
+        next = *value - next * *up;
+        if !finite(&next) {
+            return bad("spline tangent overflow");
+        }
+        *slot = next;
+    }
+    Ok(tangents)
+}
+
 /// Exact control splines of a fit curve, split to `limit` controls per entity.
 /// Compact open curves use cumulative chord parameters; the geometric locus is unchanged.
 pub fn fit_splines(points: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>> {
@@ -1466,6 +1544,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Second derivatives per unit chord on both sides of the join of two Hermite spans.
+    fn bends(p: [Vec2; 3], t: [Vec2; 3]) -> (Vec2, Vec2) {
+        let (h0, h1) = (p[0].distance(p[1]), p[1].distance(p[2]));
+        let (s0, s1) = ((p[1] - p[0]) * (1. / h0), (p[2] - p[1]) * (1. / h1));
+        (
+            (t[0] * 2. + t[1] * 4. - s0 * 6.) * (1. / h0),
+            (s1 * 6. - t[1] * 4. - t[2] * 2.) * (1. / h1),
+        )
+    }
+
+    #[test]
+    fn free_tangents_are_natural_without_held_ones() {
+        let p = [
+            Vec2::new(0., 0.),
+            Vec2::new(4., 1.),
+            Vec2::new(5., 6.),
+            Vec2::new(14., 2.),
+        ];
+        let tangents = fit_tangents(&p, &[None; 4], false).unwrap();
+        for (i, (a, b, d0, d1)) in natural_spans(&p).unwrap().into_iter().enumerate() {
+            let h = a.distance(b);
+            assert!((tangents[i] * h - d0).length() < 1e-12);
+            assert!((tangents[i + 1] * h - d1).length() < 1e-12);
+        }
+        // Two points without a tangent are a straight line.
+        let line = fit_tangents(&p[..2], &[None; 2], false).unwrap();
+        let along = (p[1] - p[0]) * (1. / p[0].distance(p[1]));
+        assert!(line.iter().all(|t| (*t - along).length() < 1e-12));
+    }
+
+    #[test]
+    fn free_tangents_keep_held_ones_and_bend_smoothly_elsewhere() {
+        let p = [
+            Vec2::new(0., 0.),
+            Vec2::new(4., 1.),
+            Vec2::new(5., 6.),
+            Vec2::new(14., 2.),
+            Vec2::new(9., -5.),
+            Vec2::new(0., 0.),
+        ];
+        let turned = Vec2::new(0.3, -1.4);
+        for periodic in [false, true] {
+            let n = if periodic { 5 } else { 6 };
+            for k in 0..n {
+                let mut held = vec![None; n];
+                held[k] = Some(turned);
+                let t = fit_tangents(&p, &held, periodic).unwrap();
+                assert_eq!((t.len(), t[k]), (n, turned));
+                for i in (0..n).filter(|i| *i != k && (periodic || (*i > 0 && i + 1 < n))) {
+                    let (a, b) = ((i + n - 1) % n, (i + 1) % n);
+                    let (before, after) = bends([p[a], p[i], p[b]], [t[a], t[i], t[b]]);
+                    assert!((before - after).length() < 1e-10, "{periodic} {k} {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_tangents_refuse_hostile_input() {
+        let p = [Vec2::new(0., 0.), Vec2::new(4., 1.), Vec2::new(5., 6.)];
+        assert!(fit_tangents(&p, &[None; 2], false).is_err());
+        assert!(fit_tangents(&p[..1], &[None], false).is_err());
+        assert!(fit_tangents(&p, &[None, Some(Vec2::new(f64::NAN, 0.)), None], false).is_err());
+        let closed = [p[0], p[1], p[2], p[0]];
+        assert!(fit_tangents(&closed, &[None; 3], true).is_err());
+        assert!(fit_tangents(&p, &[Some(p[1]), None], true).is_err());
     }
 
     #[test]

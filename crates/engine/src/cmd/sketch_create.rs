@@ -37,9 +37,9 @@ use crate::schema::sketch_create::{
     ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
     FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams, SegmentKindResult,
     SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams,
-    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult,
-    SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams,
-    ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
+    SplineInsertPointResult, SplineRemoveHandleParams, SplineRemoveHandleResult, SplineRemovePointParams, SplineRemovePointResult,
+    SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions,
+    TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -73,6 +73,7 @@ const SPLINE_REMOVE_POINT_CONTRACT: TypedContract<SplineRemovePointParams> = Typ
 const SPLINE_INSERT_POINT_CONTRACT: TypedContract<SplineInsertPointParams> = TypedContract::new();
 const SPLINE_CONTROL_POLYGON_CONTRACT: TypedContract<SplineControlPolygonParams> = TypedContract::new();
 const SPLINE_HANDLES_CONTRACT: TypedContract<SplineHandlesParams> = TypedContract::new();
+const SPLINE_REMOVE_HANDLE_CONTRACT: TypedContract<SplineRemoveHandleParams> = TypedContract::new();
 const SPLINE_RESET_HANDLES_CONTRACT: TypedContract<SplineResetHandlesParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -208,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_INSERT_POINT_CONTRACT)
         .output(output_schema_for::<SplineInsertPointResult>)
-        .params(concat!("curve: fit point spline id, at: [x,y]: a fit point is inserted where the curve passes nearest to it, between its neighbours (the curve still runs through it and all its old points; constraints on them stay); end?: start|end: `at` becomes the spline's new first or last point instead, and the curve runs on to it (refused when that end is joined to other geometry). Control point splines take no new points yet. Returns point: the new point's id", sketch_target_doc!())),
+        .params(concat!("curve: fit point spline id, at: [x,y]: a fit point is inserted where the curve passes nearest to it, between its neighbours (the curve still runs through it and all its old points; constraints on them stay); end?: start|end: `at` becomes the spline's new first or last point instead, and the curve runs on to it (refused when that end is joined to other geometry); handle?: boolean: whether the point gets a tangent handle (default: when the spline has any); without one the curve bends smoothly through it. Control point splines take no new points yet. Returns point: the new point's id", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.remove_point", "Remove Spline Point", crate::checked!("sketch.spline.remove_point", spline_remove_point))
         .icon("spline")
         .enabled(in_sketch)
@@ -230,7 +231,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_HANDLES_CONTRACT)
         .output(output_schema_for::<SplineHandlesResult>)
-        .params(concat!("curve: fit point spline id: gives it a tangent handle at each fit point (a free point joined to it by a construction line) where the curve already runs, so its shape does not change until a handle is moved; moving a fit point moves the handles nobody has turned with it. In the app a selected spline shows its handles and the first drag of one adds them. Refused for a spline that has handles already, a control point, projected, offset, patterned or equation spline. Returns curve, handles: the handle point ids in fit point order", sketch_target_doc!())),
+        .params(concat!("curve: fit point spline id: gives it a tangent handle at each fit point that has none, or only at `point?`, one of its fit points (a free point joined to it by a construction line) where the curve already runs, so its shape does not change until a handle is moved; moving a fit point moves the handles nobody has turned with it. In the app a selected spline shows its handles and the first drag of one adds them. Refused where there is a handle already, and for a control point, projected, offset, patterned or equation spline. Returns curve, handles: all its handle point ids in fit point order", sketch_target_doc!())),
+    CommandSpec::new("sketch.spline.remove_handle", "Delete Tangent Handle", crate::checked!("sketch.spline.remove_handle", spline_remove_handle))
+        .icon("spline")
+        .enabled(in_sketch)
+        .contract(&SPLINE_REMOVE_HANDLE_CONTRACT)
+        .output(output_schema_for::<SplineRemoveHandleResult>)
+        .params(concat!("curve: fit point spline id, point: a tangent handle's point, or the fit point it belongs to: that handle goes with its construction line and the constraints on it, and the curve bends smoothly through the fit point instead; the fit point and the other handles stay. Refused where there is no handle. Returns curve, handle: the removed handle point's id", sketch_target_doc!())),
     CommandSpec::new("sketch.spline.reset_handles", "Reset Tangent Handles", crate::checked!("sketch.spline.reset_handles", spline_reset_handles))
         .icon("spline")
         .enabled(in_sketch)
@@ -1416,13 +1423,18 @@ fn spline_insert_point(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(e)) if e == "end" => Some(false),
         Some(_) => return Err(bad(cmd, "`end` must be start or end")),
     };
+    let handle = match p.get("handle") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`handle` must be true or false")),
+    };
     let ((point, curve), info) = edit(s, p, cmd, false, |sk, _| {
         let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?;
         let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
         let new = match end {
-            None => sk.insert_spline_point(c, at),
-            Some(at_start) => sk.extend_spline(c, at, at_start),
+            None => sk.insert_spline_point(c, at, handle),
+            Some(at_start) => sk.extend_spline(c, at, at_start, handle),
         }
         .map_err(|e| bad(cmd, e.to_string()))?;
         let point = sk.points.get(new).map(|q| q.id.clone()).ok_or_else(|| bad(cmd, "the new point is missing"))?;
@@ -1464,19 +1476,55 @@ fn spline_control_polygon(s: &mut Session, p: &Value) -> Result<Value> {
 fn spline_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.handles";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
+    let point = match p.get("point") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(point)) => Some(point.clone()),
+        Some(_) => return Err(bad(cmd, "`point` must be one of the spline's points")),
+    };
     let (handles, info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
-        if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if !handles.is_empty()) {
-            return Err(bad(cmd, format!("`{id}` already has tangent handles")));
+        let (pts, given) = match sk.curves.get(c).map(|x| &x.kind) {
+            Some(CurveKind::Spline { pts, handles, .. }) => (pts.as_slice(), handles.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        let at = match &point {
+            Some(point) => {
+                let q = sk.resolve_point(point).ok_or_else(|| bad(cmd, format!("unknown sketch point `{point}`")))?;
+                let k = pts.iter().position(|x| *x == q).ok_or_else(|| bad(cmd, format!("`{point}` isn't one of `{id}`'s fit points")))?;
+                // A closed spline's closing point shares the first one's handle.
+                Some(if given.is_empty() || k < given.len() { k } else { 0 })
+            }
+            None => None,
+        };
+        if at.map_or(!given.is_empty() && given.iter().all(Option::is_some), |k| given.get(k).is_some_and(Option::is_some)) {
+            return Err(bad(
+                cmd,
+                format!("`{}` already has {}", point.as_deref().unwrap_or(&id), if at.is_some() { "a tangent handle" } else { "tangent handles" }),
+            ));
         }
-        sk.add_spline_handles(c).map_err(|e| bad(cmd, e.to_string()))?;
+        sk.add_spline_handles(c, at).map_err(|e| bad(cmd, e.to_string()))?;
         Ok(match sk.curves.get(c).map(|x| &x.kind) {
-            Some(CurveKind::Spline { handles, .. }) => handles.iter().filter_map(|h| sk.points.get(*h).map(|p| p.id.clone())).collect(),
+            Some(CurveKind::Spline { handles, .. }) => handles.iter().flatten().filter_map(|h| sk.points.get(*h).map(|p| p.id.clone())).collect(),
             _ => Vec::new(),
         })
     })?;
     let reply = SplineHandlesResult { curve: id, handles, sketch: info, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// One tangent handle taken off its fit point.
+fn spline_remove_handle(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.spline.remove_handle";
+    let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
+    let point = str_(p, "point").ok_or_else(|| bad(cmd, "`point` must be a tangent handle's point or its fit point"))?.to_string();
+    let (handle, info) = edit(s, p, cmd, false, |sk, _| {
+        let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
+        let at = sk.resolve_point(&point).ok_or_else(|| bad(cmd, format!("unknown sketch point `{point}`")))?;
+        sk.remove_spline_handle(c, at).map_err(|e| bad(cmd, e.to_string()))
+    })?;
+    let reply = SplineRemoveHandleResult { curve: id, handle, sketch: info, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -1496,7 +1544,7 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
         if handles.is_empty() {
             return Err(bad(cmd, format!("`{id}` has no tangent handles")));
         }
-        let removed: Vec<String> = handles.iter().filter_map(|h| sk.points.get(*h).map(|q| q.id.clone())).collect();
+        let removed: Vec<String> = handles.iter().flatten().filter_map(|h| sk.points.get(*h).map(|q| q.id.clone())).collect();
         // Removing the construction lines takes the handles with them: the spline lets go of its
         // handle points, which then belong to no curve and go with the constraints on them.
         let guides: Vec<usize> =
@@ -1613,7 +1661,7 @@ pub(super) fn leaving_dir(sk: &Sketch, ci: usize, pi: usize) -> Option<Vec2> {
         }
         CurveKind::Spline { ref pts, control, periodic, ref handles, .. } => {
             let q: Vec<Vec2> = pts.iter().filter_map(|i| sk.point(*i)).collect();
-            let tangent_handles: Vec<Vec2> = handles.iter().filter_map(|i| sk.point(*i)).collect();
+            let tangent_handles = sk.handle_positions(handles)?;
             if pts.last() == Some(&pi) {
                 if handles.is_empty() {
                     solidcraft_sketch::spline_end_tangent_mode(&q, control, periodic, true)
@@ -2172,6 +2220,54 @@ mod blend_tests {
         );
     }
 
+    /// Delete Tangent Handle takes one handle with the constraints on it and leaves the others;
+    /// `point` gives one back; Add Spline Point says whether the new point gets one.
+    #[test]
+    fn one_tangent_handle_is_deleted_and_a_point_added_without_one() {
+        let mut s = new_sketch();
+        let spline = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[-40, 0], [-15, 20], [15, -10], [40, 10]]}))["curves"])[0].clone();
+        let slots = |s: &Session| {
+            let sk = sketch(s);
+            let CurveKind::Spline { handles, .. } = &sk.curves[sk.curve_index(&spline).unwrap()].kind else { panic!("a fit spline") };
+            handles.iter().map(Option::is_some).collect::<Vec<_>>()
+        };
+        let given = ids(&run(&mut s, "sketch.spline.handles", json!({"curve": spline}))["handles"]);
+        let constraints = sketch(&s).constraints.len();
+        let guide = {
+            let sk = sketch(&s);
+            let at = sk.resolve_point(&given[1]).unwrap();
+            sk.curves.iter().find(|c| c.spline_handle_of.is_some() && c.kind.uses(at)).unwrap().id.clone()
+        };
+        run(&mut s, "sketch.dimension", json!({"entities": [guide], "value": 6}));
+
+        let removed = run(&mut s, "sketch.spline.remove_handle", json!({"curve": spline, "point": given[1]}));
+        assert_eq!((&removed["curve"], &removed["handle"]), (&json!(spline), &json!(given[1])));
+        assert_eq!(slots(&s), [true, false, true, true]);
+        assert_eq!(sketch(&s).constraints.len(), constraints, "the handle's dimension went with it");
+        for (curve, point) in [(spline.as_str(), given[1].as_str()), (guide.as_str(), given[0].as_str()), (spline.as_str(), "origin")] {
+            assert!(s.execute("sketch.spline.remove_handle", &json!({"curve": curve, "point": point})).is_err(), "{curve} {point}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(slots(&s), [true; 4]);
+        run(&mut s, "edit.redo", json!({}));
+
+        // Its fit point is where the curve now has no handle: one goes back there.
+        let fit = {
+            let sk = sketch(&s);
+            let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index(&spline).unwrap()].kind else { panic!("a fit spline") };
+            sk.points[pts[1]].id.clone()
+        };
+        let back = run(&mut s, "sketch.spline.handles", json!({"curve": spline, "point": fit}));
+        assert_eq!(back["handles"].as_array().map(Vec::len), Some(4), "{back}");
+        assert!(s.execute("sketch.spline.handles", &json!({"curve": spline, "point": fit})).is_err(), "it has one");
+
+        run(&mut s, "sketch.spline.insert_point", json!({"curve": spline, "at": [0, 5], "handle": false}));
+        assert_eq!(slots(&s), [true, true, false, true, true]);
+        run(&mut s, "sketch.spline.insert_point", json!({"curve": spline, "at": [28, -5], "handle": true}));
+        assert_eq!(slots(&s), [true, true, false, true, true, true]);
+        assert!(s.execute("sketch.spline.insert_point", &json!({"curve": spline, "at": [35, 0], "handle": 1})).is_err());
+    }
+
     #[test]
     fn fit_spline_handles_are_visible_lines_and_accept_existing_constraints() {
         let mut s = new_sketch();
@@ -2192,7 +2288,7 @@ mod blend_tests {
         assert!(tangent_lines.iter().all(|curve| curve.construction));
         let handle_id = tangent_lines[0].id.clone();
         let angle_handle_id = tangent_lines[1].id.clone();
-        let final_handle = *handles.last().unwrap();
+        let final_handle = handles.last().unwrap().unwrap();
         let final_fit_point = *pts.last().unwrap();
         assert!(
             matches!(tangent_lines.last().map(|curve| &curve.kind), Some(CurveKind::Line { a, b }) if *a == final_handle && *b == final_fit_point)

@@ -585,7 +585,9 @@ fn a_shown_tangent_handle_is_stored_and_turned_by_a_drag() {
     let stored = |h: &Harness| {
         let sk = h.app.session.doc.sketch(sid).expect("the sketch");
         match &sk.curves[sk.curve_index("s1").unwrap()].kind {
-            solidcraft_engine::sketch::CurveKind::Spline { handles, .. } => handles.iter().map(|i| sk.points[*i].id.clone()).collect::<Vec<_>>(),
+            solidcraft_engine::sketch::CurveKind::Spline { handles, .. } => {
+                handles.iter().flatten().map(|i| sk.points[*i].id.clone()).collect::<Vec<_>>()
+            }
             _ => panic!("a fit spline"),
         }
     };
@@ -774,7 +776,7 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
         let sk = h.app.session.doc.sketch(sid).expect("sketch");
         let spline = sk.curve_index("s1").expect("spline");
         let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("fit spline") };
-        let (fit, handle) = (pts[0], handles[0]);
+        let (fit, handle) = (pts[0], handles[0].unwrap());
         let line = sk
             .curves
             .iter()
@@ -790,7 +792,7 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
     let handle_pt_id = {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         let CurveKind::Spline { handles, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!() };
-        sk.points[handles[0]].id.clone()
+        sk.points[handles[0].unwrap()].id.clone()
     };
     run(&mut h, "sketch.move_points", json!({"moves": [{"point": handle_pt_id, "to": [tilted.x, tilted.y]}]}));
     h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];

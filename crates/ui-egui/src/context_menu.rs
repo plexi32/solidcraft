@@ -3280,16 +3280,31 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if curves.len() == 1 && ss.sketch.offset_distance(&curves[0]).is_some() {
         v.push(cmd(app, "sketch.offset.break", "Break Offset Association").with(json!({"curve":curves[0]})));
     }
-    // #6533: a fit point on a fit point spline, where the menu was opened over it.
-    if let [curve] = curves.as_slice()
-        && ss
-            .sketch
-            .curve_index(curve)
-            .and_then(|i| ss.sketch.curves.get(i))
-            .is_some_and(|c| matches!(c.kind, CurveKind::Spline { control: false, .. }))
+    // #6533: a fit point on a fit point spline, where the menu was opened over it. One of its
+    // tangent handles stands for the spline. A spline with handles asks whether the point gets one.
+    let tangent_handle = selected_tangent_handle(&ss.sketch, &curves, &points);
+    let fit_spline = match (&tangent_handle, curves.as_slice()) {
+        (Some((spline, _)), _) => Some(spline.as_str()),
+        (None, [curve]) => Some(curve.as_str()),
+        _ => None,
+    };
+    if let Some(curve) = fit_spline
+        && let Some(CurveKind::Spline { control: false, handles, .. }) =
+            ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind)
         && let Some(at) = menu_sketch_point(app, &ss.plane)
     {
-        v.push(cmd(app, "sketch.spline.insert_point", "Add Spline Point").with(json!({"curve": curve, "at": [at.x, at.y]})));
+        let params = json!({"curve": curve, "at": [at.x, at.y]});
+        if handles.is_empty() {
+            v.push(cmd(app, "sketch.spline.insert_point", "Add Spline Point").with(params));
+        } else {
+            for (label, handle) in [(tr!("ui.add_spline_point_with_handle"), true), (tr!("ui.add_spline_point_without_handle"), false)] {
+                let mut params = params.clone();
+                params["handle"] = json!(handle);
+                let mut item = cmd(app, "sketch.spline.insert_point", "Add Spline Point").with(params);
+                item.label = label.into();
+                v.push(item);
+            }
+        }
     }
     // #8224: any spline of the sketch's own runs the other way.
     if let [curve] = curves.as_slice()
@@ -3312,14 +3327,27 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.spline.control_polygon", tr!("cmd.sketch_spline_control_polygon")).with(json!({ "curve": curve })));
     }
     // #6502: a selected fit point spline shows its tangent handles and a drag stores them; the
-    // spline, or one of its tangent guides, puts edited handles back where they started.
-    if let [curve] = curves.as_slice()
-        && let Some(c) = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i))
-        && let Some(spline) = match &c.kind {
-            CurveKind::Spline { handles, .. } if !handles.is_empty() => Some(c.id.clone()),
-            _ => c.spline_handle_of.clone(),
-        }
+    // spline, or one of its tangent handles, puts edited handles back where they started. A
+    // handle can also go alone, and a fit point left without one can have it back.
+    if let Some((spline, handle)) = &tangent_handle {
+        v.push(cmd(app, "sketch.spline.remove_handle", "Delete Tangent Handle").with(json!({ "curve": spline, "point": handle })));
+    }
+    if let ([], [point]) = (curves.as_slice(), points.as_slice())
+        && let Some(at) = ss.sketch.resolve_point(point)
+        && let Some(spline) = ss.sketch.curves.iter().find(|c| {
+            matches!(&c.kind, CurveKind::Spline { pts, handles, .. }
+                if pts.iter().zip(handles).any(|(p, h)| *p == at && h.is_none()))
+        })
     {
+        let mut item = cmd(app, "sketch.spline.handles", "Add Tangent Handles").with(json!({ "curve": spline.id, "point": point }));
+        item.label = tr!("ui.add_tangent_handle").into();
+        v.push(item);
+    }
+    if let Some(spline) = tangent_handle.as_ref().map(|(spline, _)| spline.clone()).or_else(|| {
+        let [curve] = curves.as_slice() else { return None };
+        let c = ss.sketch.curves.get(ss.sketch.curve_index(curve)?)?;
+        matches!(&c.kind, CurveKind::Spline { handles, .. } if !handles.is_empty()).then(|| c.id.clone())
+    }) {
         v.push(cmd(app, "sketch.spline.reset_handles", "Reset Tangent Handles").with(json!({ "curve": spline })));
     }
     // #10783: a point of one spline of the sketch's own, alone, comes out of that spline.
@@ -3488,6 +3516,30 @@ fn legacy_constraint_order(l: usize, r: usize, p: usize, curves: usize, n: usize
         order.push("sketch.constraint.symmetry");
     }
     order
+}
+
+/// The fit point spline and the handle point of the one tangent handle selected: its line, or the
+/// point at its end.
+fn selected_tangent_handle(sk: &solidcraft_engine::sketch::Sketch, curves: &[String], points: &[String]) -> Option<(String, String)> {
+    use solidcraft_engine::sketch::CurveKind;
+    let takes = |spline: &solidcraft_engine::sketch::Curve, at: usize| {
+        matches!(&spline.kind, CurveKind::Spline { control: false, handles, .. } if handles.contains(&Some(at)))
+            .then(|| Some((spline.id.clone(), sk.points.get(at)?.id.clone())))
+            .flatten()
+    };
+    match (curves, points) {
+        ([line], []) => {
+            let line = sk.curves.get(sk.curve_index(line)?)?;
+            let spline = sk.curves.get(sk.curve_index(line.spline_handle_of.as_deref()?)?)?;
+            let CurveKind::Line { a, b } = line.kind else { return None };
+            takes(spline, a).or_else(|| takes(spline, b))
+        }
+        ([], [point]) => {
+            let at = sk.resolve_point(point)?;
+            sk.curves.iter().find_map(|spline| takes(spline, at))
+        }
+        _ => None,
+    }
 }
 
 /// Where on the active sketch's plane the viewport menu was opened (sketch coordinates).
@@ -5834,6 +5886,76 @@ mod tests {
         let sk = &state.sketch(sid).unwrap().sketch;
         let added = sk.point(sk.curves[sk.curve_index(&fit).unwrap()].kind.point_ids()[2]).unwrap();
         assert!(added.dist(at) < 0.5, "the new fit point is where the menu was opened: {added:?}");
+    }
+
+    /// A tangent handle selected, by its line or the point at its end, offers what its spline does:
+    /// a new fit point with a handle or without one. It also offers to delete that handle, and its
+    /// fit point then offers it back.
+    #[test]
+    fn tangent_handle_context_menu_deletes_it_and_adds_points_with_or_without_one() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let fit = h.app.run("sketch.spline.fit_point", json!({"points":[[0,0],[10,8],[20,0],[30,6]],"connect":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let given = h.app.run("sketch.spline.handles", json!({"curve": fit})).unwrap();
+        let handle = given["handles"][1].as_str().unwrap().to_owned();
+        let sid = h.app.session.active_sketch.unwrap();
+        // The handle's line, its place, its fit point, and which fit points have a handle.
+        let read = |h: &crate::scenario::Harness| {
+            let state = h.app.session.world_state().unwrap();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let solidcraft_engine::sketch::CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(&fit).unwrap()].kind else {
+                panic!("a spline")
+            };
+            let end = sk.resolve_point(&handle);
+            let line = end.and_then(|end| sk.curves.iter().find(|c| c.spline_handle_of.is_some() && c.kind.uses(end))).map(|c| c.id.clone());
+            (line, end.and_then(|end| sk.point(end)), sk.points[pts[1]].id.clone(), handles.iter().map(Option::is_some).collect::<Vec<_>>())
+        };
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.settle();
+        let (line, at, fit_point, _) = read(&h);
+        let (line, at) = (line.unwrap(), at.unwrap());
+
+        for selected in [Sel::SketchCurve { id: line, sketch: None }, Sel::SketchPoint { id: handle.clone() }] {
+            h.app.session.selection = vec![selected.clone()];
+            h.settle();
+            h.step(&json!({"click":{"world":[at.x,at.y,0]},"button":"right"})).unwrap();
+            let menu = items(&h.app, &Target::Viewport);
+            let labels: Vec<&str> = menu.iter().map(|i| i.label.as_str()).collect();
+            for label in
+                ["Add Spline Point with Tangent Handle", "Add Spline Point without Tangent Handle", "Delete Tangent Handle", "Reset Tangent Handles"]
+            {
+                assert!(labels.contains(&label), "{selected:?} offers {label}: {labels:?}");
+            }
+            assert!(!labels.contains(&"Add Spline Point"), "{labels:?}");
+            let delete = menu.iter().find(|i| i.id == "sketch.spline.remove_handle").unwrap();
+            assert!(delete.enabled);
+            assert_eq!(delete.params, Some(json!({"curve": fit, "point": handle})));
+            for (label, gets) in [("Add Spline Point with Tangent Handle", true), ("Add Spline Point without Tangent Handle", false)] {
+                let item = menu.iter().find(|i| i.label == label).unwrap().clone();
+                let ctx = h.ctx.clone();
+                run_item(&mut h.app, &ctx, &item, &Target::Viewport);
+                assert_eq!(read(&h).3.iter().filter(|has| !**has).count(), usize::from(!gets), "{label}");
+                assert_eq!(read(&h).3.len(), 5, "{label}");
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            close(&mut h.app);
+        }
+
+        h.app.session.selection = vec![Sel::SketchPoint { id: handle.clone() }];
+        h.settle();
+        h.step(&json!({"click":{"world":[at.x,at.y,0]},"button":"right"})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:sketch.spline.remove_handle"}})).unwrap();
+        assert_eq!(read(&h).3, [true, false, true, true]);
+
+        h.app.session.selection = vec![Sel::SketchPoint { id: fit_point.clone() }];
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|i| i.id == "sketch.spline.handles").expect("the fit point offers its handle back");
+        assert_eq!((item.label.as_str(), item.params.clone()), ("Add Tangent Handle", Some(json!({"curve": fit, "point": fit_point}))));
     }
 
     /// #10783: a right-click on one of a spline's points offers Remove Spline Point, and the item

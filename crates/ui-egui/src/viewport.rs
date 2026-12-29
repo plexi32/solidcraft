@@ -6026,7 +6026,7 @@ fn spline_handle_point_indices(
         .iter()
         .filter_map(|id| sk.curve_index(id).and_then(|index| sk.curves.get(index)))
         .flat_map(|curve| match &curve.kind {
-            CurveKind::Spline { handles, .. } => handles.to_vec(),
+            CurveKind::Spline { handles, .. } => handles.iter().flatten().copied().collect(),
             _ => Vec::new(),
         })
         .collect()
@@ -6062,7 +6062,7 @@ fn selected_spline_handles(
             Sel::SketchPoint { id } => {
                 let Some(point) = sk.resolve_point(id) else { continue };
                 for curve in &sk.curves {
-                    if matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.contains(&point)) {
+                    if matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.contains(&Some(point))) {
                         selected.insert(curve.id.clone());
                     }
                 }
@@ -6116,8 +6116,9 @@ fn spline_handle_mirrors(sk: &solidcraft_engine::sketch::Sketch, splines: &std::
         let Some(curve) = sk.curves.get(index) else { continue };
         let CurveKind::Spline { pts, handles, .. } = &curve.kind else { continue };
         for (fit, handle) in pts.iter().zip(handles) {
-            let (Some(fit), Some(handle_pos)) = (sk.point(*fit), sk.point(*handle)) else { continue };
-            mirrors.push((*handle, fit * 2.0 - handle_pos));
+            let Some(handle) = *handle else { continue };
+            let (Some(fit), Some(handle_pos)) = (sk.point(*fit), sk.point(handle)) else { continue };
+            mirrors.push((handle, fit * 2.0 - handle_pos));
         }
     }
     mirrors
@@ -6218,7 +6219,7 @@ pub(crate) fn store_preview_handle_line(app: &mut SolveApp, curve: &str, k: usiz
     let CurveKind::Spline { pts, handles, .. } = &sk.curves.get(sk.curve_index(curve)?)?.kind else {
         return None;
     };
-    let (&fit, &handle) = (pts.get(k)?, handles.get(k)?);
+    let (&fit, handle) = (pts.get(k)?, (*handles.get(k)?)?);
     sk.curves.iter().find_map(|c| {
         (c.spline_handle_of.as_deref() == Some(curve)
             && matches!(c.kind, CurveKind::Line { a, b } if (a == fit && b == handle) || (a == handle && b == fit)))
@@ -20633,7 +20634,7 @@ mod tests {
         let spline = sketch
             .add_curve(CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
             .unwrap();
-        sketch.add_spline_handles(spline).unwrap();
+        sketch.add_spline_handles(spline, None).unwrap();
 
         let (unselected, hidden_points) = selected_spline_handles(&sketch, &[]);
         assert!(unselected.is_empty());
@@ -20644,11 +20645,12 @@ mod tests {
         let (selected, visible_points) = selected_spline_handles(&sketch, &selection);
         assert_eq!(selected, ["s1".to_string()].into_iter().collect());
         let CurveKind::Spline { handles, .. } = &sketch.curves[spline].kind else { panic!("expected a fit spline") };
+        let handles: Vec<usize> = handles.iter().flatten().copied().collect();
         assert_eq!(visible_points, handles.iter().copied().collect());
         let mirrors = selected_spline_handle_mirrors(&sketch, &selection);
         assert_eq!(mirrors.len(), handles.len());
         let CurveKind::Spline { pts, .. } = &sketch.curves[spline].kind else { panic!("expected a fit spline") };
-        for ((handle_index, mirror), (fit, handle)) in mirrors.iter().zip(pts.iter().zip(handles)) {
+        for ((handle_index, mirror), (fit, handle)) in mirrors.iter().zip(pts.iter().zip(&handles)) {
             assert_eq!(*handle_index, *handle);
             assert_eq!(*mirror, sketch.point(*fit).unwrap() * 2.0 - sketch.point(*handle).unwrap());
             let id = &sketch.points[*handle].id;

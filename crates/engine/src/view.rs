@@ -1123,7 +1123,7 @@ pub struct SplineGuide {
     pub point: Option<usize>,
 }
 
-/// The tangent guides spline `curve` shows while it is selected: one per fit point, from its
+/// The tangent guides spline `curve` shows while it is selected: one per tangent handle, from its
 /// stored handles, or else from where [`Sketch::spline_handle_preview`] would start them. Empty
 /// for a curve that is not a fit spline or cannot take handles.
 pub fn spline_tangent_guides(sk: &Sketch, curve: usize) -> Vec<SplineGuide> {
@@ -1132,7 +1132,8 @@ pub fn spline_tangent_guides(sk: &Sketch, curve: usize) -> Vec<SplineGuide> {
     };
     let guide = |fit: Vec2, handle: Vec2, point| SplineGuide { fit, handle, mirror: fit * 2.0 - handle, point };
     if !handles.is_empty() {
-        return pts.iter().zip(handles).filter_map(|(fit, handle)| Some(guide(sk.point(*fit)?, sk.point(*handle)?, Some(*handle)))).collect();
+        // A fit point without a handle shows none.
+        return pts.iter().zip(handles).filter_map(|(fit, handle)| Some(guide(sk.point(*fit)?, sk.point((*handle)?)?, *handle))).collect();
     }
     let Some(preview) = sk.spline_handle_preview(curve) else { return Vec::new() };
     pts.iter().zip(preview).filter_map(|(fit, handle)| Some(guide(sk.point(*fit)?, handle, None))).collect()
@@ -1151,6 +1152,7 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
     let (fit_point, handle_point) = pts
         .iter()
         .zip(handles)
+        .filter_map(|(fit, handle)| Some((fit, handle.as_ref()?)))
         .find_map(|(fit, handle)| ((*fit == *a && *handle == *b) || (*fit == *b && *handle == *a)).then_some((*fit, *handle)))?;
     let origin = sk.point(fit_point)?;
     let handle = sk.point(handle_point)?;
@@ -1228,7 +1230,7 @@ impl<'a> SketchPointVisibility<'a> {
             CurveKind::Spline { handles, .. } => handles.as_slice(),
             _ => &[],
         }) {
-            if let Some(point) = sk.points.get(*handle) {
+            if let Some(point) = handle.and_then(|handle| sk.points.get(handle)) {
                 hidden.insert(point.id.as_str());
             }
         }

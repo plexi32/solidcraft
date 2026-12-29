@@ -258,6 +258,10 @@ impl Curves for Solidcore {
         fit_projection::natural_spans(p).map_err(refused)
     }
 
+    fn fit_tangents(&self, p: &[Vec2], held: &[Option<Vec2>], periodic: bool) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::fit_tangents(p, held, periodic).map_err(refused)
+    }
+
     fn bspline_closest(
         &self,
         ctrl: &[Vec2],

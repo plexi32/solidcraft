@@ -1089,7 +1089,7 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         // invalid references as out-of-range indices for the ordinary validator to reject.
         let mut candidate = Sketch::new();
         let mut local = BTreeMap::new();
-        for point in pts.iter().chain(handles) {
+        for point in pts.iter().chain(handles.iter().flatten()) {
             if let Some(p) = sketch.points.get(*point) {
                 let next = local.len();
                 if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(*point) {
@@ -1117,7 +1117,7 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         line_template.centerline = false;
         line_template.fixed = false;
         line_template.infinite = false;
-        for (&a, &b) in pts.iter().zip(handles) {
+        for (&a, &b) in pts.iter().zip(handles).filter_map(|(point, handle)| Some((point, handle.as_ref()?))) {
             if !pairs.get(&spline.id).is_some_and(|pairs| pairs.contains(&(a.min(b), a.max(b)))) {
                 let mut line = line_template.clone();
                 line.kind = CurveKind::Line { a, b };
@@ -1869,7 +1869,7 @@ mod tests {
         let sample = |sketch: &solidcraft_sketch::Sketch, t| {
             let CurveKind::Spline { pts, handles, .. } = &sketch.curves[0].kind else { panic!("spline") };
             let pts: Vec<_> = pts.iter().map(|p| sketch.point(*p).unwrap()).collect();
-            let handles: Vec<_> = handles.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            let handles = sketch.handle_positions(handles).unwrap();
             solidcraft_sketch::spline_point_with_handles(&pts, &handles, false, t)
         };
         for n in 0..=100 {

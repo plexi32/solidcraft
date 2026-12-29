@@ -155,9 +155,11 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
     let spline = sk
         .add_curve(CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
         .unwrap();
-    sk.add_spline_handles(spline).unwrap();
+    sk.add_spline_handles(spline, None).unwrap();
 
     let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("expected a fit spline") };
+    let handles: Vec<usize> = handles.iter().copied().flatten().collect();
+    assert_eq!(handles.len(), positions.len());
     let natural = solidcraft_sketch::fit_beziers(&positions);
     for (index, handle) in handles.iter().enumerate() {
         let position = sk.point(*handle).unwrap();

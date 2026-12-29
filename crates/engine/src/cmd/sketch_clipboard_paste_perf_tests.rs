@@ -301,7 +301,7 @@ fn add_shape(sk: &mut Sketch, doc: &mut Document, rng: &mut Lcg, circles: &mut V
             if rng.coin() && control {
                 let _ = sk.add_spline_control_polygon(s);
             } else if rng.coin() && !control {
-                let _ = sk.add_spline_handles(s);
+                let _ = sk.add_spline_handles(s, None);
             }
         }
         _ => {

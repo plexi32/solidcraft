@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "cmd.sketch.spline.remove_handle": "حذف مقبض المماس",
+    "ui.add_spline_point_with_handle": "إضافة نقطة إلى المنحنى الشريحي مع مقبض مماس",
+    "ui.add_spline_point_without_handle": "إضافة نقطة إلى المنحنى الشريحي بدون مقبض مماس",
+    "ui.add_tangent_handle": "إضافة مقبض مماس"
+  },
+  "de": {
+    "cmd.sketch.spline.remove_handle": "Tangentengriff löschen",
+    "ui.add_spline_point_with_handle": "Splinepunkt mit Tangentengriff hinzufügen",
+    "ui.add_spline_point_without_handle": "Splinepunkt ohne Tangentengriff hinzufügen",
+    "ui.add_tangent_handle": "Tangentengriff hinzufügen"
+  },
+  "en": {
+    "cmd.sketch.spline.remove_handle": "Delete Tangent Handle",
+    "ui.add_spline_point_with_handle": "Add Spline Point with Tangent Handle",
+    "ui.add_spline_point_without_handle": "Add Spline Point without Tangent Handle",
+    "ui.add_tangent_handle": "Add Tangent Handle"
+  },
+  "he": {
+    "cmd.sketch.spline.remove_handle": "מחיקת ידית משיק",
+    "ui.add_spline_point_with_handle": "הוספת נקודה לספליין עם ידית משיק",
+    "ui.add_spline_point_without_handle": "הוספת נקודה לספליין ללא ידית משיק",
+    "ui.add_tangent_handle": "הוספת ידית משיק"
+  },
+  "ja": {
+    "cmd.sketch.spline.remove_handle": "接線ハンドルを削除",
+    "ui.add_spline_point_with_handle": "接線ハンドル付きのスプライン点を追加",
+    "ui.add_spline_point_without_handle": "接線ハンドルなしのスプライン点を追加",
+    "ui.add_tangent_handle": "接線ハンドルを追加"
+  },
+  "ko": {
+    "cmd.sketch.spline.remove_handle": "접선 핸들 삭제",
+    "ui.add_spline_point_with_handle": "접선 핸들이 있는 스플라인 점 추가",
+    "ui.add_spline_point_without_handle": "접선 핸들이 없는 스플라인 점 추가",
+    "ui.add_tangent_handle": "접선 핸들 추가"
+  },
+  "vi": {
+    "cmd.sketch.spline.remove_handle": "Xóa tay nắm tiếp tuyến",
+    "ui.add_spline_point_with_handle": "Thêm điểm Spline có tay nắm tiếp tuyến",
+    "ui.add_spline_point_without_handle": "Thêm điểm Spline không có tay nắm tiếp tuyến",
+    "ui.add_tangent_handle": "Thêm tay nắm tiếp tuyến"
+  },
+  "zh": {
+    "cmd.sketch.spline.remove_handle": "删除切线控制柄",
+    "ui.add_spline_point_with_handle": "添加带切线控制柄的样条曲线点",
+    "ui.add_spline_point_without_handle": "添加不带切线控制柄的样条曲线点",
+    "ui.add_tangent_handle": "添加切线控制柄"
+  }
+}

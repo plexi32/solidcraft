@@ -4498,7 +4498,7 @@ fn a_reversed_spline_runs_the_other_way_along_the_same_path() {
         assert_eq!(r["curve"], json!(id), "{r}");
         let after = sketch(&s);
         let fit_points = |k: &CurveKind| match k {
-            CurveKind::Spline { pts, handles, .. } => (pts.clone(), handles.clone()),
+            CurveKind::Spline { pts, handles, .. } => (pts.clone(), handles.iter().copied().flatten().collect::<Vec<_>>()),
             _ => (Vec::new(), Vec::new()),
         };
         let (mut reversed, handles) = fit_points(&before.curves[ci].kind);
@@ -12457,7 +12457,7 @@ fn random_sketch(rng: &mut Rng, items: usize) -> Sketch {
                     (0..4).filter_map(|i| sk.add_point(p + Vec2::new(f64::from(i) * 4.0, rng.unit() * 6.0 - 3.0), None).ok()).collect();
                 let spline = CurveKind::Spline { pts, control, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
                 if let Ok(spline) = sk.add_curve(spline, None) {
-                    let _ = if control { sk.add_spline_control_polygon(spline).map(|_| ()) } else { sk.add_spline_handles(spline) };
+                    let _ = if control { sk.add_spline_control_polygon(spline).map(|_| ()) } else { sk.add_spline_handles(spline, None) };
                 }
             }
             _ => {
@@ -12630,7 +12630,7 @@ fn spline_guides_are_copied_with_their_spline_as_before() {
     let fit: Vec<usize> = (0..4).map(|i| sk.add_point(Vec2::new(f64::from(i) * 5.0, f64::from(i % 2)), None).unwrap()).collect();
     let fit_spline =
         sk.add_curve(CurveKind::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
-    sk.add_spline_handles(fit_spline).unwrap();
+    sk.add_spline_handles(fit_spline, None).unwrap();
     let control: Vec<usize> = (0..4).map(|i| sk.add_point(Vec2::new(f64::from(i) * 5.0, 10.0 + f64::from(i % 2)), None).unwrap()).collect();
     let control_spline =
         sk.add_curve(CurveKind::Spline { pts: control, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();

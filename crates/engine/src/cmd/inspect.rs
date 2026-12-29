@@ -687,6 +687,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                     periodic,
                     tangent_handles: handles
                         .iter()
+                        .flatten()
                         .map(|&point| SplineTangentHandle {
                             point: pid(point),
                             at: at(point),

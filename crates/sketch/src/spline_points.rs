@@ -6,7 +6,8 @@
 //! `Sketch::points`), so constraints on its points and on the curve stay as they were.
 //!
 //! A spline with tangent handles (#6502) gets a handle and its construction line at the new
-//! point, and reversing it mirrors its handles so the curve keeps its shape.
+//! point unless the caller wants the point without one, and reversing it mirrors its handles so
+//! the curve keeps its shape. One handle can be taken off its fit point.
 //!
 //! Control point splines take no new points yet: their knots are uniform, so one more control
 //! point re-spreads every span and the whole curve moves, wherever the point goes.
@@ -14,6 +15,7 @@
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
+use crate::curves::handle_unit;
 use crate::model::{ConstraintKind, CurveKind, Result, Sketch, SketchError};
 
 /// Closer than this (relative to the spline's size) to one of its points, a new point would
@@ -24,8 +26,9 @@ impl Sketch {
     /// Insert a fit point into spline `ci` where the curve passes nearest to `at`, and return its
     /// index. The point lies on the curve, which still runs through it and through all its old
     /// points; between them the curve shifts slightly, as interpolation through one more point
-    /// does.
-    pub fn insert_spline_point(&mut self, ci: usize, at: Vec2) -> Result<usize> {
+    /// does. The point gets a tangent handle when `handle` says so, or by default when the spline
+    /// has any.
+    pub fn insert_spline_point(&mut self, ci: usize, at: Vec2, handle: Option<bool>) -> Result<usize> {
         let pts = self.editable_spline(ci)?;
         if !at.is_finite() {
             return Err(SketchError::Invalid("the position must be finite".into()));
@@ -49,33 +52,70 @@ impl Sketch {
         if [pos.get(piece), pos.get(piece + 1)].into_iter().flatten().any(|p| p.dist(new) <= SAME_POINT * size) {
             return Err(SketchError::Invalid("there is already a spline point there".into()));
         }
-        // A handle at the new point follows the curve's slope there, per unit chord as the
-        // handles store it.
+        // A handle at the new point follows the curve's slope there, stored as every handle is:
+        // per unit chord, times the point's `handle_unit`.
         let chord = pos.get(piece).zip(pos.get(piece + 1)).map_or(1.0, |(a, b)| a.dist(*b).max(1e-9));
-        let unit = pos.get(piece).zip(pos.get(piece + 1)).map_or(1.0, |(a, b)| ((a.dist(new) + new.dist(*b)) / 2.0).max(1e-9));
-        let handle = new + slope * (unit / chord);
+        let mut places = pos;
+        places.insert(piece + 1, new);
+        let along = new + slope * (handle_unit(&places, false, piece + 1) / chord);
+        let units = self.spline_handle_units(ci);
         let p = self.add_point(new, None)?;
         if let Some(CurveKind::Spline { pts, .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
             pts.insert(piece + 1, p);
         }
-        self.add_spline_handle(ci, piece + 1, p, handle, false)?;
+        self.add_spline_handle(ci, piece + 1, p, along, false, handle)?;
+        self.keep_spline_slopes(ci, &units);
         Ok(p)
     }
 
-    /// Give spline `ci`, when it has tangent handles, a handle at `handle` for its new fit point
-    /// `p` (handle number `at`), with its construction line. `last` when `p` is the open spline's
-    /// last point, whose handle points back along the curve.
-    fn add_spline_handle(&mut self, ci: usize, at: usize, p: usize, handle: Vec2, last: bool) -> Result<()> {
+    /// Each tangent handle point of spline `ci` with its fit point and the length it is measured
+    /// against there ([`handle_unit`]).
+    fn spline_handle_units(&self, ci: usize) -> Vec<(usize, usize, f64)> {
+        let Some(CurveKind::Spline { pts, handles, periodic, .. }) = self.curves.get(ci).map(|c| &c.kind) else { return Vec::new() };
+        let Some(pos) = pts.iter().map(|i| self.point(*i)).collect::<Option<Vec<Vec2>>>() else { return Vec::new() };
+        pts.iter().zip(handles).enumerate().filter_map(|(i, (p, h))| Some(((*h)?, *p, handle_unit(&pos, *periodic, i)))).collect()
+    }
+
+    /// Keep the curve's slope at the handles spline `ci` had before it took a new point, `before`
+    /// being its [`Sketch::spline_handle_units`] then. A handle is measured against the chords
+    /// beside its point, so the ones next to the new point change length with those chords; left
+    /// as they were, they would bend the curve there. A handle held in place stays.
+    fn keep_spline_slopes(&mut self, ci: usize, before: &[(usize, usize, f64)]) {
+        let locked = self.locked_points();
+        for (h, p, unit) in self.spline_handle_units(ci) {
+            let Some((_, _, old)) = before.iter().find(|(was, _, _)| *was == h) else { continue };
+            if *old == unit || locked.get(h).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(at) = self.point(p)
+                && let Some(q) = self.points.get_mut(h)
+            {
+                q.pos = at + (q.pos - at) * (unit / *old);
+            }
+        }
+    }
+
+    /// Give spline `ci` a handle at `handle` for its new fit point `p` (handle number `at`), with
+    /// its construction line, when it is `wanted`, by default when the spline has handles. `last`
+    /// when `p` is the open spline's last point, whose handle points back along the curve.
+    fn add_spline_handle(&mut self, ci: usize, at: usize, p: usize, handle: Vec2, last: bool, wanted: Option<bool>) -> Result<()> {
         let Some(curve) = self.curves.get(ci) else { return Ok(()) };
-        let CurveKind::Spline { handles, .. } = &curve.kind else { return Ok(()) };
-        if handles.is_empty() {
+        let CurveKind::Spline { pts, handles, periodic, .. } = &curve.kind else { return Ok(()) };
+        let wanted = wanted.unwrap_or(!handles.is_empty());
+        if handles.is_empty() && !wanted {
             return Ok(());
         }
+        // The slots of the points the spline had before `p`.
+        let before = pts.len().saturating_sub(1 + usize::from(*periodic));
         let spline_id = curve.id.clone();
-        let h = self.add_point(handle, None)?;
+        let h = if wanted { Some(self.add_point(handle, None)?) } else { None };
         if let Some(CurveKind::Spline { handles, .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
+            if handles.is_empty() {
+                handles.resize(before, None);
+            }
             handles.insert(at.min(handles.len()), h);
         }
+        let Some(h) = h else { return Ok(()) };
         let id = self.fresh("h")?;
         let (a, b) = if last { (h, p) } else { (p, h) };
         let line = self.add_line_pts(a, b, Some(&id))?;
@@ -89,8 +129,8 @@ impl Sketch {
     /// Add `to` to fit spline `ci` as its new first (`at_start`) or last point, and return its
     /// index: the curve runs on from its old end through it. The old end becomes an inner point,
     /// so it must not be joined to anything (another curve, or a constraint on that point or a
-    /// tangency of the spline).
-    pub fn extend_spline(&mut self, ci: usize, to: Vec2, at_start: bool) -> Result<usize> {
+    /// tangency of the spline). `handle` as for [`Sketch::insert_spline_point`].
+    pub fn extend_spline(&mut self, ci: usize, to: Vec2, at_start: bool, handle: Option<bool>) -> Result<usize> {
         let pts = self.editable_spline(ci)?;
         if matches!(self.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { periodic: true, .. })) {
             return Err(SketchError::Invalid("a closed spline has no end to extend".into()));
@@ -99,7 +139,9 @@ impl Sketch {
             return Err(SketchError::Invalid("the position must be finite".into()));
         }
         let end = if at_start { pts.first() } else { pts.last() }.copied().ok_or_else(|| SketchError::Invalid("empty spline".into()))?;
-        let joined = self.curves.iter().enumerate().any(|(i, c)| i != ci && c.kind.uses(end))
+        // The spline's own tangent handle lines (#6502) are part of it, not other geometry.
+        let own = self.curves.get(ci).map(|c| c.id.as_str());
+        let joined = self.curves.iter().enumerate().any(|(i, c)| i != ci && c.spline_guide_owner() != own && c.kind.uses(end))
             || self.constraints.iter().any(|k| {
                 let (points, curves) = k.kind.indices();
                 points.contains(&end) || (curves.contains(&ci) && matches!(k.kind, ConstraintKind::Tangent { .. } | ConstraintKind::Smooth { .. }))
@@ -117,13 +159,15 @@ impl Sketch {
         let old_end = pos.get(if at_start { 0 } else { pos.len().saturating_sub(1) }).copied().unwrap_or(to);
         if !at_start
             && let Some(CurveKind::Spline { handles, .. }) = self.curves.get(ci).map(|c| &c.kind)
-            && let Some(h) = handles.last().copied()
+            && let Some(h) = handles.last().copied().flatten()
             && let Some(q) = self.points.get_mut(h)
         {
             q.pos = old_end * 2.0 - q.pos;
         }
         let along = (to - old_end).normalized().unwrap_or(Vec2::new(1.0, 0.0));
-        let handle = to - along * old_end.dist(to).max(1e-9);
+        // One chord meets the new end, so its handle is measured against a third of that.
+        let arm = to - along * (old_end.dist(to) / 3.0).max(1e-9);
+        let units = self.spline_handle_units(ci);
         let p = self.add_point(to, None)?;
         let count = if let Some(CurveKind::Spline { pts, .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
             if at_start {
@@ -135,7 +179,8 @@ impl Sketch {
         } else {
             0
         };
-        self.add_spline_handle(ci, if at_start { 0 } else { count }, p, handle, !at_start)?;
+        self.add_spline_handle(ci, if at_start { 0 } else { count.saturating_sub(1) }, p, arm, !at_start, handle)?;
+        self.keep_spline_slopes(ci, &units);
         Ok(p)
     }
 
@@ -232,7 +277,10 @@ impl Sketch {
         if let Some(CurveKind::Spline { pts, handles, .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
             *pts = left;
             if at < handles.len() {
-                handle = Some(handles.remove(at));
+                handle = handles.remove(at);
+            }
+            if handles.iter().all(Option::is_none) {
+                handles.clear();
             }
         }
         if let Some(h) = handle {
@@ -267,6 +315,51 @@ impl Sketch {
         Ok(true)
     }
 
+    /// Take the tangent handle off one fit point of spline `ci` and return the handle point's id.
+    /// `p` is the handle point or the fit point. The handle goes with its construction line and
+    /// the constraints on it, and the curve bends smoothly through the fit point instead; the
+    /// other points keep their handles. Without any left the spline runs through its fit points as
+    /// if it had never had one.
+    pub fn remove_spline_handle(&mut self, ci: usize, p: usize) -> Result<String> {
+        let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
+        let CurveKind::Spline { pts, handles, .. } = &curve.kind else {
+            return Err(SketchError::WrongKind(curve.id.clone(), "only a spline has tangent handles".into()));
+        };
+        // A closed spline's closing point shares the first one's handle.
+        let k = handles
+            .iter()
+            .position(|h| *h == Some(p))
+            .or_else(|| pts.iter().position(|q| *q == p).map(|k| if k < handles.len() { k } else { 0 }))
+            .ok_or_else(|| SketchError::Invalid(format!("that point isn't one of {}'s points or tangent handles", curve.id)))?;
+        let h = handles.get(k).copied().flatten().ok_or_else(|| SketchError::Invalid("that point has no tangent handle".into()))?;
+        let name = self.points.get(h).map(|q| q.id.clone()).ok_or_else(|| SketchError::Invalid("missing spline handle".into()))?;
+        let spline_id = curve.id.clone();
+        let mut candidate = self.clone();
+        if let Some(CurveKind::Spline { handles, .. }) = candidate.curves.get_mut(ci).map(|c| &mut c.kind) {
+            if let Some(slot) = handles.get_mut(k) {
+                *slot = None;
+            }
+            if handles.iter().all(Option::is_none) {
+                handles.clear();
+            }
+        }
+        let lines: Vec<usize> = candidate
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.spline_handle_of.as_deref() == Some(spline_id.as_str()) && c.kind.uses(h))
+            .map(|(i, _)| i)
+            .collect();
+        candidate.drop_curves(&lines);
+        if h != 0 && !candidate.point_used_by_curve(h) {
+            candidate.keep_ties_through(&[h]);
+            candidate.remove_points(&[h]);
+        }
+        candidate.validate_spline_handles()?;
+        *self = candidate;
+        Ok(name)
+    }
+
     /// Reverse spline `ci`'s direction: its last point becomes its first and the curve runs the
     /// other way along the same path. Its points are reversed in place, so every point, and every
     /// constraint on them and on the curve, stays. The shape doesn't change: a fit spline's chord
@@ -299,13 +392,19 @@ impl Sketch {
                     // The closing point repeats the first, which keeps its place: the handles of
                     // the others run the other way after it.
                     handles[1..].reverse();
-                    mirrored.extend(pts.iter().zip(handles.iter()).map(|(p, h)| (*p, *h)));
+                    mirrored.extend(pts.iter().zip(handles.iter()).filter_map(|(p, h)| Some((*p, (*h)?))));
                 } else {
                     // An open spline's end handles already point the other way along the curve;
                     // its inner ones turn about their points.
                     handles.reverse();
                     let n = handles.len();
-                    mirrored.extend(pts.iter().zip(handles.iter()).enumerate().filter(|(i, _)| *i != 0 && *i + 1 != n).map(|(_, (p, h))| (*p, *h)));
+                    mirrored.extend(
+                        pts.iter()
+                            .zip(handles.iter())
+                            .enumerate()
+                            .filter(|(i, _)| *i != 0 && *i + 1 != n)
+                            .filter_map(|(_, (p, h))| Some((*p, (*h)?))),
+                    );
                 }
             }
         }

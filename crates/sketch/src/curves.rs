@@ -546,28 +546,68 @@ pub fn fit_tangent_handles(p: &[Vec2], periodic: bool) -> crate::model::Result<V
     Ok(handles)
 }
 
-/// Cubic pieces using tangent-handle positions. Dividing by [`handle_unit`] preserves the natural
-/// interpolant; adjacent spans scale each derivative by their chord so the tangent remains smooth.
-pub fn fit_beziers_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool) -> crate::model::Result<Vec<[Vec2; 4]>> {
-    if handles.is_empty() {
-        return fit_beziers_mode(p, periodic);
+/// Where the tangent handle of each fit point lies: the one `handles` gives, or for a point
+/// without one, where a handle leaves the curve as it runs.
+pub fn tangent_handles_on_curve(p: &[Vec2], handles: &[Option<Vec2>], periodic: bool) -> crate::model::Result<Vec<Vec2>> {
+    if handles.iter().all(Option::is_none) {
+        return fit_tangent_handles(p, periodic);
     }
+    let derivatives = handle_derivatives(p, handles, periodic)?;
+    let mut out = Vec::with_capacity(handles.len());
+    for (i, ((point, handle), derivative)) in p.iter().zip(handles).zip(derivatives).enumerate() {
+        if let Some(handle) = handle {
+            out.push(*handle);
+            continue;
+        }
+        let last = !periodic && i + 1 == p.len();
+        let mut arm = derivative * handle_unit(p, periodic, i);
+        if arm.len() <= 1e-9 {
+            // A curve that stops at the point has no direction there: along the chord, as
+            // `fit_tangent_handles` does.
+            let (a, b) = if last { (i.saturating_sub(1), i) } else { (i, i + 1) };
+            arm = p.get(a).zip(p.get(b)).map_or(arm, |(a, b)| (*b - *a) * (1e-6 / a.dist(*b).max(1e-9)));
+        }
+        out.push(if last { *point - arm } else { *point + arm });
+    }
+    Ok(out)
+}
+
+/// The curve's derivative per unit chord at each fit point: what its handle says, or where it has
+/// none, the one that keeps the curvature continuous there.
+fn handle_derivatives(p: &[Vec2], handles: &[Option<Vec2>], periodic: bool) -> crate::model::Result<Vec<Vec2>> {
     let count = if periodic { p.len().saturating_sub(1) } else { p.len() };
-    if handles.len() != count || p.len() < 2 || p.iter().chain(handles).any(|point| !crate::model::in_range(*point)) {
+    if handles.len() != count || p.len() < 2 || p.iter().chain(handles.iter().flatten()).any(|point| !crate::model::in_range(*point)) {
         return Err(crate::model::SketchError::Invalid("spline tangent handles do not match its fit points".into()));
     }
     if periodic {
         crate::periodic::validate_periodic_points(p)?;
     }
-    let derivatives: Vec<Vec2> = handles
+    let held: Vec<Option<Vec2>> = handles
         .iter()
+        .zip(p)
         .enumerate()
-        .map(|(i, handle)| {
-            let point = p[i];
-            let vector = if periodic || i + 1 < p.len() { *handle - point } else { point - *handle };
-            vector / handle_unit(p, periodic, i)
+        .map(|(i, (handle, point))| {
+            let handle = (*handle)?;
+            let vector = if periodic || i + 1 < p.len() { handle - *point } else { *point - handle };
+            Some(vector / handle_unit(p, periodic, i))
         })
         .collect();
+    if let Some(all) = held.iter().copied().collect::<Option<Vec<Vec2>>>() {
+        return Ok(all);
+    }
+    solidcraft_kernel::curves::fit_tangents(p, &held, periodic).map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
+}
+
+/// Cubic pieces using tangent-handle positions, one slot per fit point (none at all: the natural
+/// interpolant). Dividing by [`handle_unit`] preserves the natural interpolant; adjacent spans
+/// scale each derivative by their chord so the tangent remains smooth. A point whose slot is
+/// empty takes the tangent that keeps the curvature continuous there.
+pub fn fit_beziers_with_handles(p: &[Vec2], handles: &[Option<Vec2>], periodic: bool) -> crate::model::Result<Vec<[Vec2; 4]>> {
+    if handles.iter().all(Option::is_none) {
+        return fit_beziers_mode(p, periodic);
+    }
+    let count = handles.len();
+    let derivatives = handle_derivatives(p, handles, periodic)?;
     let spans = if periodic { count } else { p.len() - 1 };
     let mut pieces = Vec::with_capacity(spans);
     for i in 0..spans {
@@ -590,7 +630,7 @@ fn bezier_at(piece: [Vec2; 4], t: f64) -> Vec2 {
     piece[0] * (u * u * u) + piece[1] * (3.0 * u * u * t) + piece[2] * (3.0 * u * t * t) + piece[3] * (t * t * t)
 }
 
-pub fn spline_point_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool, t: f64) -> Vec2 {
+pub fn spline_point_with_handles(p: &[Vec2], handles: &[Option<Vec2>], periodic: bool, t: f64) -> Vec2 {
     let Ok(pieces) = fit_beziers_with_handles(p, handles, periodic) else {
         return p.first().copied().unwrap_or_default();
     };
@@ -619,7 +659,7 @@ pub fn spline_point_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool, t
     pieces.get(i).copied().map(|piece| bezier_at(piece, x - i as f64)).unwrap_or_default()
 }
 
-pub fn spline_polyline_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool) -> Vec<Vec2> {
+pub fn spline_polyline_with_handles(p: &[Vec2], handles: &[Option<Vec2>], periodic: bool) -> Vec<Vec2> {
     let Ok(pieces) = fit_beziers_with_handles(p, handles, periodic) else {
         return Vec::new();
     };
@@ -635,7 +675,7 @@ pub fn spline_polyline_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool
     out
 }
 
-pub fn spline_end_tangent_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool, at_end: bool) -> Option<Vec2> {
+pub fn spline_end_tangent_with_handles(p: &[Vec2], handles: &[Option<Vec2>], periodic: bool, at_end: bool) -> Option<Vec2> {
     let pieces = fit_beziers_with_handles(p, handles, periodic).ok()?;
     let piece = if at_end { pieces.last()? } else { pieces.first()? };
     if at_end { (piece[3] - piece[2]).normalized() } else { (piece[1] - piece[0]).normalized() }
@@ -964,7 +1004,7 @@ mod tests {
     #[test]
     fn editable_fit_handles_preserve_natural_curves_and_change_the_curvature() {
         let points = [Vec2::new(0.0, 0.0), Vec2::new(7.0, 8.0), Vec2::new(20.0, 4.0), Vec2::new(32.0, 13.0)];
-        let handles = fit_tangent_handles(&points, false).unwrap();
+        let handles: Vec<_> = fit_tangent_handles(&points, false).unwrap().into_iter().map(Some).collect();
         let natural = fit_beziers(&points);
         let represented = fit_beziers_with_handles(&points, &handles, false).unwrap();
         for (actual, expected) in represented.iter().zip(&natural) {
@@ -974,7 +1014,7 @@ mod tests {
         }
 
         let mut edited = handles.clone();
-        edited[1] += Vec2::new(0.0, 3.0);
+        edited[1] = edited[1].map(|at| at + Vec2::new(0.0, 3.0));
         let changed = fit_beziers_with_handles(&points, &edited, false).unwrap();
         assert_eq!(changed[0][0], points[0]);
         assert_eq!(changed[0][3], points[1]);
@@ -985,7 +1025,7 @@ mod tests {
     #[test]
     fn editable_periodic_fit_handles_preserve_the_cyclic_interpolant() {
         let points = [Vec2::new(0.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(6.0, 5.0), Vec2::new(-2.0, 4.0), Vec2::new(0.0, 0.0)];
-        let handles = fit_tangent_handles(&points, true).unwrap();
+        let handles: Vec<_> = fit_tangent_handles(&points, true).unwrap().into_iter().map(Some).collect();
         let natural = crate::periodic_beziers(&points).unwrap();
         let represented = fit_beziers_with_handles(&points, &handles, true).unwrap();
         for (actual, expected) in represented.iter().zip(&natural) {

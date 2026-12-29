@@ -2734,7 +2734,7 @@ fn a_fit_point_inserted_into_a_spline_keeps_the_curve_through_its_points() {
     let old: Vec<Vec2> = pts.iter().map(|i| sk.point(*i).unwrap()).collect();
     for (at, slot, apart) in [(v(18.0, 9.0), 2, 0.05), (v(31.0, 9.0), 3, 0.05), (v(44.0, 9.0), 4, 1.0)] {
         let mut k = sk.clone();
-        let p = k.insert_spline_point(s, at).unwrap();
+        let p = k.insert_spline_point(s, at, None).unwrap();
         let new = k.point(p).unwrap();
         assert!(off_curve(&sk, s, new) < 1e-9, "the new point is on the old curve: {new:?}");
         assert!(new.dist(at) < 2.0, "near the spot asked for: {new:?}");
@@ -2751,14 +2751,14 @@ fn a_fit_point_inserted_into_a_spline_keeps_the_curve_through_its_points() {
     }
     // A spot on an existing point, a control point spline and something not a spline are refused.
     let mut k = sk.clone();
-    assert!(k.insert_spline_point(s, old[2]).is_err());
+    assert!(k.insert_spline_point(s, old[2], None).is_err());
     assert_eq!(k, sk, "a refused insertion changes nothing");
     let cv: Vec<usize> = old.iter().map(|q| k.add_point(*q + v(0.0, 30.0), None).unwrap()).collect();
     let c = k.add_curve(CurveKind::Spline { pts: cv, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
-    assert!(k.insert_spline_point(c, v(20.0, 38.0)).is_err());
+    assert!(k.insert_spline_point(c, v(20.0, 38.0), None).is_err());
     let l = k.add_line(v(0.0, -10.0), v(50.0, -10.0), None, None, None).unwrap();
-    assert!(k.insert_spline_point(l, v(20.0, -10.0)).is_err());
-    assert!(k.insert_spline_point(s, v(f64::NAN, 0.0)).is_err());
+    assert!(k.insert_spline_point(l, v(20.0, -10.0), None).is_err());
+    assert!(k.insert_spline_point(s, v(f64::NAN, 0.0), None).is_err());
 }
 
 /// #6533: a closed spline takes a point in its closing span too, before the repeated first point,
@@ -2767,13 +2767,13 @@ fn a_fit_point_inserted_into_a_spline_keeps_the_curve_through_its_points() {
 fn a_fit_point_inserted_into_a_closed_spline_keeps_it_closed() {
     let mut sk = Sketch::new();
     let (pts, s) = wave_spline(&mut sk, true);
-    let p = sk.insert_spline_point(s, v(25.0, -8.0)).unwrap();
+    let p = sk.insert_spline_point(s, v(25.0, -8.0), None).unwrap();
     let CurveKind::Spline { pts: now, periodic, .. } = &sk.curves[s].kind else { panic!() };
     assert!(periodic);
     assert_eq!(now.len(), pts.len() + 1);
     assert_eq!((now[now.len() - 2], now.first(), now.last()), (p, Some(&pts[0]), Some(&pts[0])));
     assert!(off_curve(&sk, s, sk.point(p).unwrap()) < 1e-9);
-    assert!(sk.extend_spline(s, v(60.0, 0.0), false).is_err(), "a closed spline has no end");
+    assert!(sk.extend_spline(s, v(60.0, 0.0), false, None).is_err(), "a closed spline has no end");
 }
 
 /// #6533: a spline runs on to a new first or last point, unless that end is joined to something.
@@ -2781,15 +2781,15 @@ fn a_fit_point_inserted_into_a_closed_spline_keeps_it_closed() {
 fn a_spline_extends_to_a_new_end_unless_the_end_is_joined() {
     let mut sk = Sketch::new();
     let (pts, s) = wave_spline(&mut sk, false);
-    let end = sk.extend_spline(s, v(60.0, 10.0), false).unwrap();
-    let start = sk.extend_spline(s, v(-10.0, 5.0), true).unwrap();
+    let end = sk.extend_spline(s, v(60.0, 10.0), false, None).unwrap();
+    let start = sk.extend_spline(s, v(-10.0, 5.0), true, None).unwrap();
     let CurveKind::Spline { pts: now, .. } = &sk.curves[s].kind else { panic!() };
     assert_eq!((now.first(), now.last(), now.len()), (Some(&start), Some(&end), pts.len() + 2));
     assert_eq!(sk.curves[s].kind.ends(), Some((start, end)));
     // A line from the end: the end is shared, so the spline does not run past it.
     sk.add_line(v(60.0, 10.0), v(70.0, 10.0), Some(end), None, None).unwrap();
-    assert!(sk.extend_spline(s, v(65.0, 20.0), false).is_err());
-    assert!(sk.extend_spline(s, v(-10.0, 5.0), true).is_err(), "already a point there");
+    assert!(sk.extend_spline(s, v(65.0, 20.0), false, None).is_err());
+    assert!(sk.extend_spline(s, v(-10.0, 5.0), true, None).is_err(), "already a point there");
 }
 
 /// Where spline `s`'s points are, in order.
@@ -5190,14 +5190,186 @@ fn scaling_a_spline_with_handles_scales_its_curve() {
     let mut handles = crate::curves::fit_tangent_handles(&p, false).unwrap();
     // A turned handle, so the curve is not the natural one.
     handles[1] += Vec2::new(1.5, -2.0);
+    let handles: Vec<Option<Vec2>> = handles.into_iter().map(Some).collect();
     let before = crate::curves::fit_beziers_with_handles(&p, &handles, false).unwrap();
     for f in [0.1, 3.0] {
         let scaled: Vec<Vec2> = p.iter().map(|q| *q * f).collect();
-        let scaled_handles: Vec<Vec2> = handles.iter().map(|q| *q * f).collect();
+        let scaled_handles: Vec<Option<Vec2>> = handles.iter().map(|q| q.map(|q| q * f)).collect();
         let after = crate::curves::fit_beziers_with_handles(&scaled, &scaled_handles, false).unwrap();
         for (a, b) in after.iter().zip(&before) {
             for (x, y) in a.iter().zip(b) {
                 assert!(x.dist(*y * f) < 1e-9 * f.max(1.0), "scale {f}: {x:?} vs {:?}", *y * f);
+            }
+        }
+    }
+}
+
+/// The bend (second derivative per unit chord) the spline `s` has just before and just after its
+/// fit point `k`.
+fn bends_at(sk: &Sketch, s: usize, k: usize) -> (Vec2, Vec2) {
+    let segs = sk.exact_segs(s).unwrap();
+    let cubic = |i: usize| {
+        let Seg2::Cubic { p0, p1, p2, p3 } = segs[i] else { panic!("a cubic piece") };
+        (p0, p1, p2, p3, 6.0 / p0.dist(p3).powi(2))
+    };
+    let (_, a1, a2, a3, fa) = cubic(k - 1);
+    let (b0, b1, b2, _, fb) = cubic(k);
+    ((a1 - a2 * 2.0 + a3) * fa, (b0 - b1 * 2.0 + b2) * fb)
+}
+
+/// One tangent handle taken off a spline: the other handles and every fit point stay, the curve
+/// is smooth in curvature where it went, and a handle put back there does not move the curve.
+/// The last one gone, the spline is the natural one.
+#[test]
+fn one_tangent_handle_comes_off_and_goes_back_on() {
+    let mut sk = Sketch::new();
+    let fit = [v(0.0, 0.0), v(8.0, 6.0), v(17.0, 2.0), v(25.0, 10.0)];
+    let pts: Vec<usize> = fit.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let s = sk
+        .add_curve(CurveKind::Spline { pts: pts.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    let natural = sk.exact_segs(s).unwrap();
+    assert!(sk.remove_spline_handle(s, pts[1]).is_err(), "no handle to take off");
+    sk.add_spline_handles(s, None).unwrap();
+    let slots = |sk: &Sketch| {
+        let CurveKind::Spline { handles, .. } = &sk.curves[s].kind else { panic!("a spline") };
+        handles.clone()
+    };
+    for h in [1, 2] {
+        let h = slots(&sk)[h].unwrap();
+        sk.points[h].pos += v(1.5, -2.5);
+    }
+    let (before, after) = bends_at(&sk, s, 1);
+    assert!(before.dist(after) > 0.01, "a turned handle breaks the curvature");
+    let turned = sk.point(slots(&sk)[2].unwrap()).unwrap();
+    let (points, lines) = (sk.points.len(), sk.curves.len());
+
+    // By its own point; the fit point names it as well.
+    let mut by_fit_point = sk.clone();
+    by_fit_point.remove_spline_handle(s, pts[1]).unwrap();
+    let handle = slots(&sk)[1].unwrap();
+    let name = sk.points[handle].id.clone();
+    assert_eq!(sk.remove_spline_handle(s, handle).unwrap(), name);
+    assert_eq!(sk, by_fit_point);
+    assert_eq!((sk.points.len(), sk.curves.len()), (points - 1, lines - 1), "the handle point and its line went");
+    assert_eq!(slots(&sk).iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
+    assert_eq!(sk.point(slots(&sk)[2].unwrap()), Some(turned), "the next handle stays turned");
+    assert_eq!(spline_places(&sk, s), fit);
+    let (before, after) = bends_at(&sk, s, 1);
+    assert!(before.dist(after) < 1e-9, "{before:?} {after:?}");
+    assert!(sk.remove_spline_handle(s, pts[1]).is_err(), "only once");
+    let saved: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+    assert_eq!(saved, sk, "saving keeps the empty slot");
+
+    let without = sk.polyline(s);
+    sk.add_spline_handles(s, Some(1)).unwrap();
+    assert!(slots(&sk).iter().all(Option::is_some));
+    assert!(curves_apart(&without, &sk.polyline(s)) < 1e-9, "a handle starts on the curve");
+
+    for p in &pts {
+        sk.remove_spline_handle(s, *p).unwrap();
+    }
+    assert!(slots(&sk).is_empty());
+    assert_eq!(sk.exact_segs(s).unwrap(), natural);
+    assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()));
+}
+
+/// A new fit point gets a tangent handle or none, as asked: by default when the spline has any.
+/// A closed spline and a reversed one keep each handle at its own point.
+#[test]
+fn a_new_fit_point_takes_a_tangent_handle_or_none() {
+    for closed in [false, true] {
+        for stored in [false, true] {
+            for wanted in [None, Some(false), Some(true)] {
+                let mut sk = Sketch::new();
+                let (pts, s) = wave_spline(&mut sk, closed);
+                if stored {
+                    sk.add_spline_handles(s, None).unwrap();
+                }
+                let p = sk.insert_spline_point(s, v(18.0, 9.0), wanted).unwrap();
+                sk.validate_spline_handles().unwrap();
+                let CurveKind::Spline { pts: now, handles, .. } = &sk.curves[s].kind else { panic!("a spline") };
+                let k = now.iter().position(|q| *q == p).unwrap();
+                let case = format!("closed {closed}, stored {stored}, wanted {wanted:?}");
+                let gets = wanted.unwrap_or(stored);
+                if !stored && !gets {
+                    assert!(handles.is_empty(), "{case}");
+                    continue;
+                }
+                assert_eq!(handles.len(), now.len() - usize::from(closed), "{case}");
+                assert_eq!(now.len(), pts.len() + 1);
+                for (i, h) in handles.iter().enumerate() {
+                    assert_eq!(h.is_some(), if i == k { gets } else { stored }, "{case}: {i}");
+                }
+                if !gets {
+                    let (before, after) = bends_at(&sk, s, k);
+                    assert!(before.dist(after) < 1e-9, "{case}: {before:?} {after:?}");
+                }
+                // The other way along, the same curve.
+                let shape = sk.polyline(s);
+                sk.reverse_spline(s).unwrap();
+                sk.validate_spline_handles().unwrap();
+                assert!(curves_apart(&shape, &sk.polyline(s)) < 1e-6, "{case}");
+                // Taking the point out leaves no slot behind.
+                sk.remove_spline_point(s, p).unwrap();
+                sk.validate_spline_handles().unwrap();
+            }
+        }
+    }
+}
+
+/// A fit point added close to one with a tangent handle, or between two, barely moves the curve:
+/// the handles beside it keep the curve's slope. Without a handle of its own the curvature is
+/// continuous at the new point, which moves the curve a little more.
+#[test]
+fn a_new_fit_point_beside_a_tangent_handle_keeps_the_curve() {
+    for closed in [false, true] {
+        for turn in [v(0.0, 0.0), v(1.0, -1.5)] {
+            let mut sk = Sketch::new();
+            let (_, s) = wave_spline(&mut sk, closed);
+            sk.add_spline_handles(s, None).unwrap();
+            let CurveKind::Spline { handles, .. } = &sk.curves[s].kind else { panic!("a spline") };
+            let turned = handles[2].unwrap();
+            sk.points[turned].pos += turn;
+            let before = sk.polyline(s);
+            let pieces = sk.exact_segs(s).unwrap();
+            for (piece, t) in [(1, 0.05), (1, 0.5), (1, 0.95), (2, 0.05), (2, 0.95)] {
+                for wanted in [None, Some(false), Some(true)] {
+                    let mut k = sk.clone();
+                    let at = pieces[piece].point_at(t);
+                    let p = k.insert_spline_point(s, at, wanted).unwrap();
+                    k.validate_spline_handles().unwrap();
+                    assert!(k.point(p).unwrap().dist(at) < 1e-6);
+                    let moved = curves_apart(&before, &k.polyline(s));
+                    let most = if wanted == Some(false) { 0.5 } else { 0.1 };
+                    assert!(moved < most, "closed {closed}, turn {turn:?}, piece {piece} at {t}, wanted {wanted:?}: moved {moved}");
+                }
+            }
+            // A handle held in place stays there.
+            sk.add_constraint(ConstraintKind::Fix { p: turned }, None).unwrap();
+            let held = sk.point(turned);
+            sk.insert_spline_point(s, pieces[1].point_at(0.95), None).unwrap();
+            assert_eq!(sk.point(turned), held);
+        }
+    }
+}
+
+/// A spline with tangent handles run on past either end keeps every piece it had.
+#[test]
+fn extending_a_spline_with_tangent_handles_keeps_its_old_pieces() {
+    for (to, at_start) in [(v(52.0, -3.0), false), (v(70.0, 10.0), false), (v(-2.0, -1.0), true), (v(-20.0, 5.0), true)] {
+        let mut sk = Sketch::new();
+        let (pts, s) = wave_spline(&mut sk, false);
+        sk.add_spline_handles(s, None).unwrap();
+        let before = sk.exact_segs(s).unwrap();
+        sk.extend_spline(s, to, at_start, None).unwrap();
+        sk.validate_spline_handles().unwrap();
+        let after = sk.exact_segs(s).unwrap();
+        assert_eq!(after.len(), pts.len());
+        let kept = if at_start { &after[1..] } else { &after[..before.len()] };
+        for (a, b) in before.iter().zip(kept) {
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert!(a.point_at(t).dist(b.point_at(t)) < 1e-9, "to {to:?}: {a:?} became {b:?}");
             }
         }
     }
@@ -5211,7 +5383,7 @@ fn deleting_a_fit_point_takes_the_splines_tangent_lines() {
     let pts: Vec<usize> = [v(0.0, 0.0), v(8.0, 6.0), v(17.0, 2.0), v(25.0, 10.0)].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
     let fit = pts[1];
     let spline = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
-    sk.add_spline_handles(spline).unwrap();
+    sk.add_spline_handles(spline, None).unwrap();
     let before = sk.points.len();
     sk.remove_points(&[fit]);
     assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "no tangent line is left without its spline");
@@ -5230,9 +5402,9 @@ fn spline_handle_preview_matches_the_stored_handles() {
     let spline = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
     let preview = sk.spline_handle_preview(spline).expect("a fit spline previews its handles");
     assert_eq!(preview.len(), fit.len());
-    sk.add_spline_handles(spline).unwrap();
+    sk.add_spline_handles(spline, None).unwrap();
     let CurveKind::Spline { handles, .. } = &sk.curves[spline].kind else { panic!("a fit spline") };
-    for (shown, stored) in preview.iter().zip(handles) {
+    for (shown, stored) in preview.iter().zip(handles.iter().flatten()) {
         assert!(shown.dist(sk.point(*stored).unwrap()) < 1e-12, "{shown:?}");
     }
     assert!(sk.spline_handle_preview(spline).is_none(), "stored handles are not previewed");
@@ -7505,7 +7677,7 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
         }
         let spline = sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs: None, handles: Vec::new() }, Some("s1")).unwrap();
         if with_handles {
-            sk.add_spline_handles(spline).unwrap();
+            sk.add_spline_handles(spline, None).unwrap();
         } else if control {
             sk.add_spline_control_polygon(spline).unwrap();
         }
@@ -7528,7 +7700,7 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
         for handle in [false, true] {
             let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("spline") };
             let point = if handle {
-                let Some(point) = handles.get(2) else { continue };
+                let Some(Some(point)) = handles.get(2) else { continue };
                 *point
             } else {
                 pts[2]

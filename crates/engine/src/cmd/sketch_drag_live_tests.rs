@@ -526,7 +526,7 @@ fn untouched_spline_handles_follow_a_dragged_fit_point() {
         let sk = sketch_of(s);
         let ci = sk.curve_index(&id).expect("the spline");
         match &sk.curves[ci].kind {
-            solidcraft_sketch::CurveKind::Spline { pts, handles, .. } => (pts.clone(), handles.clone()),
+            solidcraft_sketch::CurveKind::Spline { pts, handles, .. } => (pts.clone(), handles.iter().flatten().copied().collect::<Vec<_>>()),
             _ => panic!("a spline"),
         }
     };

@@ -277,6 +277,10 @@ pub trait Curves: Backend {
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused>;
     /// The natural fit's Hermite pieces through `p`, keeping its chord-length parameters.
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused>;
+    /// The tangent at each of `p`, per unit chord length, of the spline through them that keeps
+    /// the tangents `held` gives and has continuous curvature at the other points. A `periodic`
+    /// one repeats its first point as its last, with one tangent for both, and needs one held.
+    fn fit_tangents(&self, p: &[Vec2], held: &[Option<Vec2>], periodic: bool) -> Result<Vec<Vec2>, CurveRefused>;
     /// Exact closest point on a non-rational planar B-spline, including active basis weights and
     /// unit left normal; `None` for rational splines or invalid inputs.
     fn bspline_closest(

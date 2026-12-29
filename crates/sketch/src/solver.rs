@@ -507,7 +507,7 @@ impl State<'_> {
         }
         let bits = pts
             .iter()
-            .chain(handles)
+            .chain(handles.iter().flatten())
             .flat_map(|i| {
                 let q = self.p(*i);
                 [q.x.to_bits(), q.y.to_bits()]
@@ -533,7 +533,7 @@ impl State<'_> {
                 if handles.is_empty() || *control {
                     crate::curves::spline_polyline_mode(&p, *control, *degree, *periodic, nurbs.as_ref())
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Option<Vec2>> = handles.iter().map(|point| point.map(|point| self.p(point))).collect();
                     crate::curves::spline_polyline_with_handles(&p, &handles, *periodic)
                 }
             }
@@ -686,7 +686,7 @@ impl State<'_> {
                     let k = (*degree as usize).min(cad_values::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
                     crate::curves::bspline_beziers(&p, k).iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
                 } else if !handles.is_empty() {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Option<Vec2>> = handles.iter().map(|point| point.map(|point| self.p(point))).collect();
                     crate::curves::fit_beziers_with_handles(&p, &handles, *periodic)
                         .unwrap_or_default()
                         .into_iter()
@@ -829,7 +829,7 @@ impl State<'_> {
                 if handles.is_empty() || *control {
                     crate::curves::end_curvature(&|t| crate::curves::spline_point_mode(&q, *control, *degree, *periodic, nurbs.as_ref(), t), at_end)
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Option<Vec2>> = handles.iter().map(|point| point.map(|point| self.p(point))).collect();
                     crate::curves::end_curvature(&|t| crate::curves::spline_point_with_handles(&q, &handles, *periodic, t), at_end)
                 }
             }
@@ -883,7 +883,7 @@ impl State<'_> {
                 if handles.is_empty() {
                     crate::curves::spline_end_tangent_mode(&q, *control, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Option<Vec2>> = handles.iter().map(|point| point.map(|point| self.p(point))).collect();
                     crate::curves::spline_end_tangent_with_handles(&q, &handles, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 }
             }

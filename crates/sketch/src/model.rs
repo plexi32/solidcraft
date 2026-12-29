@@ -274,10 +274,11 @@ pub enum CurveKind {
         /// curve it is); none: the clamped uniform B-spline over its points, all weights 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nurbs: Option<crate::Nurbs>,
-        /// Editable control points for fit-spline tangent handles. Empty retains legacy
-        /// natural interpolation.
+        /// Editable control points for fit-spline tangent handles, one slot per fit point; a
+        /// point whose slot is `None` has no handle and the curve bends smoothly through it.
+        /// Never only empty slots: an empty list retains legacy natural interpolation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        handles: Vec<usize>,
+        handles: Vec<Option<usize>>,
     },
     /// Conic from `a` to `b` shaped by the `apex` point and `rho` in (0, 1) (0.5 parabola,
     /// less elliptical, more hyperbolic).
@@ -296,7 +297,7 @@ impl CurveKind {
             CurveKind::Circle { c, .. } => vec![*c],
             CurveKind::Arc { c, a, b } => vec![*c, *a, *b],
             CurveKind::Ellipse { c, m, .. } => vec![*c, *m],
-            CurveKind::Spline { pts, handles, .. } => pts.iter().chain(handles).copied().collect(),
+            CurveKind::Spline { pts, handles, .. } => pts.iter().chain(handles.iter().flatten()).copied().collect(),
             CurveKind::Conic { a, b, apex, .. } => vec![*a, *b, *apex],
         }
     }
@@ -324,7 +325,7 @@ impl CurveKind {
                 for q in pts.iter_mut() {
                     *q = f(*q);
                 }
-                for q in handles.iter_mut() {
+                for q in handles.iter_mut().flatten() {
                     *q = f(*q);
                 }
             }
@@ -2770,7 +2771,7 @@ impl Sketch {
             CurveKind::Conic { a, b, apex, rho } => Some(vec![Seg2::Conic { a: pt(a)?, apex: pt(apex)?, b: pt(b)?, w: rho / (1.0 - rho).max(1e-9) }]),
             CurveKind::Spline { pts, control: false, periodic, handles, .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
-                let handles: Vec<Vec2> = handles.iter().map(pt).collect::<Option<_>>()?;
+                let handles = self.handle_positions(handles)?;
                 Some(
                     crate::curves::fit_beziers_with_handles(&p, &handles, *periodic)
                         .ok()?
@@ -2840,7 +2841,7 @@ impl Sketch {
             },
             CurveKind::Spline { pts, control, degree, periodic, nurbs, handles } => {
                 let p: Option<Vec<Vec2>> = pts.iter().map(pt).collect();
-                let handles: Option<Vec<Vec2>> = handles.iter().map(pt).collect();
+                let handles = self.handle_positions(handles);
                 match (p, handles) {
                     (Some(p), Some(handles)) if !control => crate::curves::spline_polyline_with_handles(&p, &handles, *periodic),
                     (Some(p), Some(_)) | (Some(p), None) => crate::curves::spline_polyline_mode(&p, *control, *degree, *periodic, nurbs.as_ref()),
@@ -2918,9 +2919,10 @@ impl Sketch {
                     let expected = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
                     if *control
                         || handles.len() != expected
-                        || handles.iter().any(|point| *point >= self.points.len())
-                        || handles.iter().any(|point| pts.contains(point))
-                        || handles.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != handles.len()
+                        || handles.iter().all(Option::is_none)
+                        || handles.iter().flatten().any(|point| *point >= self.points.len())
+                        || handles.iter().flatten().any(|point| pts.contains(point))
+                        || handles.iter().flatten().collect::<std::collections::BTreeSet<_>>().len() != handles.iter().flatten().count()
                     {
                         return Err(SketchError::Invalid("invalid spline tangent handles".into()));
                     }
@@ -2928,10 +2930,7 @@ impl Sketch {
                         .iter()
                         .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline point".into())))
                         .collect::<Result<_>>()?;
-                    let tangent: Vec<Vec2> = handles
-                        .iter()
-                        .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline handle".into())))
-                        .collect::<Result<_>>()?;
+                    let tangent = self.handle_positions(handles).ok_or_else(|| SketchError::Invalid("missing spline handle".into()))?;
                     crate::curves::fit_beziers_with_handles(&fit, &tangent, *periodic)?;
                 }
                 "s"
@@ -2961,11 +2960,18 @@ impl Sketch {
         Ok(self.curves.len() - 1)
     }
 
-    /// Give a fit spline one editable tangent handle at each fit point. The handles begin at the
-    /// natural cubic control offsets, preserving its exact curve.
-    pub fn add_spline_handles(&mut self, curve: usize) -> Result<()> {
+    /// Where a fit spline's tangent handles are, one slot per fit point as `handles` has them.
+    /// `None` when one of them is not a point of the sketch.
+    pub fn handle_positions(&self, handles: &[Option<usize>]) -> Option<Vec<Option<Vec2>>> {
+        handles.iter().map(|handle| handle.map_or(Some(None), |h| self.point(h).map(Some))).collect()
+    }
+
+    /// Give a fit spline an editable tangent handle at each fit point that has none, or only at
+    /// fit point `at` (counted from 0). The handles begin where the curve already runs,
+    /// preserving its exact curve.
+    pub fn add_spline_handles(&mut self, curve: usize, at: Option<usize>) -> Result<()> {
         let mut candidate = self.clone();
-        candidate.add_spline_handles_in_place(curve)?;
+        candidate.add_spline_handles_in_place(curve, at)?;
         candidate.validate_spline_handles()?;
         *self = candidate;
         Ok(())
@@ -3055,7 +3061,8 @@ impl Sketch {
             if handles.is_empty() || natural.contains(&index) {
                 continue;
             }
-            for (k, &handle) in handles.iter().enumerate() {
+            for (k, handle) in handles.iter().enumerate() {
+                let Some(handle) = *handle else { continue };
                 // A closed spline's last fit point closes it at its first and shares its handle.
                 let closing = if *periodic && k == 0 { pts.last().copied() } else { None };
                 let Some(fit) = pts.get(k).copied().into_iter().chain(closing).find(|&q| moving(q)) else { continue };
@@ -3082,7 +3089,7 @@ impl Sketch {
         }
     }
 
-    /// A fit spline's handle points, and where its fit points would put them.
+    /// The handle points a fit spline has, and where its fit points would put them.
     fn natural_handles(&self, curve: usize) -> Option<(Vec<usize>, Vec<Vec2>)> {
         let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &self.curves.get(curve)?.kind else {
             return None;
@@ -3092,7 +3099,7 @@ impl Sketch {
         }
         let fit: Vec<Vec2> = pts.iter().map(|i| self.point(*i)).collect::<Option<_>>()?;
         let natural = crate::curves::fit_tangent_handles(&fit, *periodic).ok()?;
-        (natural.len() == handles.len()).then(|| (handles.clone(), natural))
+        (natural.len() == handles.len()).then(|| handles.iter().zip(natural).filter_map(|(h, at)| Some(((*h)?, at))).unzip())
     }
 
     /// Add tangent handles to every fit spline that does not have them yet.
@@ -3118,7 +3125,7 @@ impl Sketch {
         }
         let mut candidate = self.clone();
         for index in missing {
-            candidate.add_spline_handles_in_place(index)?;
+            candidate.add_spline_handles_in_place(index, None)?;
         }
         candidate.validate_spline_handles()?;
         *self = candidate;
@@ -3161,7 +3168,7 @@ impl Sketch {
         crate::curves::fit_tangent_handles(&fit, *periodic).ok()
     }
 
-    fn add_spline_handles_in_place(&mut self, curve: usize) -> Result<()> {
+    fn add_spline_handles_in_place(&mut self, curve: usize, at: Option<usize>) -> Result<()> {
         let (points, periodic, existing, spline_id) = match self.curves.get(curve) {
             Some(Curve { id, link: None, kind: CurveKind::Spline { pts, control: false, periodic, handles, .. }, .. }) => {
                 (pts.clone(), *periodic, handles.clone(), id.clone())
@@ -3169,11 +3176,15 @@ impl Sketch {
             Some(_) => return Err(SketchError::Invalid("tangent handles require a fit spline".into())),
             None => return Err(SketchError::Invalid("unknown spline".into())),
         };
-        if !existing.is_empty() {
+        let slots = if periodic { points.len().saturating_sub(1) } else { points.len() };
+        let mut handles = if existing.is_empty() { vec![None; slots] } else { existing };
+        // The fit points to give one, that have none.
+        let missing: Vec<usize> = handles.iter().enumerate().filter(|(k, h)| h.is_none() && at.is_none_or(|at| at == *k)).map(|(k, _)| k).collect();
+        if missing.is_empty() {
             return Ok(());
         }
         self.spline_handles_allowed(&spline_id)?;
-        let count = if periodic { points.len().saturating_sub(1) } else { points.len() };
+        let count = missing.len();
         if self.points.len().saturating_add(count) > crate::limits::max_points()
             || self.curves.len().saturating_add(count) > crate::limits::max_curves()
         {
@@ -3183,16 +3194,22 @@ impl Sketch {
             .iter()
             .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline point".into())))
             .collect::<Result<_>>()?;
-        let handle_positions = crate::curves::fit_tangent_handles(&fit_points, periodic)?;
-        let mut handles = Vec::with_capacity(count);
-        for position in handle_positions {
-            handles.push(self.add_point(position, None)?);
+        let stored = self.handle_positions(&handles).ok_or_else(|| SketchError::Invalid("missing spline handle".into()))?;
+        let positions = crate::curves::tangent_handles_on_curve(&fit_points, &stored, periodic)?;
+        let mut added = Vec::with_capacity(count);
+        for index in missing {
+            let (Some(position), Some(point), Some(slot)) = (positions.get(index), points.get(index), handles.get_mut(index)) else {
+                return Err(SketchError::Invalid("spline tangent data is incomplete".into()));
+            };
+            let handle = self.add_point(*position, None)?;
+            *slot = Some(handle);
+            added.push((index, *point, handle));
         }
         if let Some(CurveKind::Spline { handles: target, .. }) = self.curves.get_mut(curve).map(|curve| &mut curve.kind) {
-            *target = handles.clone();
+            *target = handles;
         }
-        for (index, (point, handle)) in points.iter().take(count).zip(handles).enumerate() {
-            let (start, end) = if !periodic && index + 1 == points.len() { (handle, *point) } else { (*point, handle) };
+        for (index, point, handle) in added {
+            let (start, end) = if !periodic && index + 1 == points.len() { (handle, point) } else { (point, handle) };
             let id = self.fresh("h")?;
             let line = self.add_line_pts(start, end, Some(&id))?;
             if let Some(curve) = self.curves.get_mut(line) {
@@ -3271,8 +3288,10 @@ impl Sketch {
                 continue;
             }
             let count = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
+            // A point without a handle has no line either; a spline without any keeps no slots.
+            let present = handles.iter().flatten().count();
             work = work.saturating_add(count).saturating_add(pts.len());
-            if work > 1_000_000 || *control || handles.len() != count || helper_lines.len() != count {
+            if work > 1_000_000 || *control || handles.len() != count || present == 0 || helper_lines.len() != present {
                 return Err(SketchError::Invalid("invalid spline tangent handle count".into()));
             }
             let helper_points: std::collections::BTreeSet<(usize, usize)> = helper_lines
@@ -3284,20 +3303,18 @@ impl Sketch {
                 })
                 .collect();
             let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect();
-            let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect();
-            if unique.len() != handles.len() || handles.iter().any(|handle| fit_indices.contains(handle)) {
+            let unique: std::collections::BTreeSet<usize> = handles.iter().flatten().copied().collect();
+            if unique.len() != present || handles.iter().flatten().any(|handle| fit_indices.contains(handle)) {
                 return Err(SketchError::Invalid("invalid spline tangent handle points".into()));
             }
             let fit: Vec<Vec2> = pts
                 .iter()
                 .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline point".into())))
                 .collect::<Result<_>>()?;
-            let tangent: Vec<Vec2> = handles
-                .iter()
-                .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline handle".into())))
-                .collect::<Result<_>>()?;
+            let tangent = self.handle_positions(handles).ok_or_else(|| SketchError::Invalid("missing spline handle".into()))?;
             crate::curves::fit_beziers_with_handles(&fit, &tangent, *periodic)?;
             for (point, handle) in pts.iter().take(count).zip(handles) {
+                let Some(handle) = handle else { continue };
                 if !helper_points.contains(&((*point).min(*handle), (*point).max(*handle))) {
                     return Err(SketchError::Invalid("missing spline tangent construction line".into()));
                 }
@@ -3514,7 +3531,7 @@ impl Sketch {
             .filter_map(|i| self.curves.get(*i))
             .flat_map(|c| match &c.kind {
                 _ if self.is_freeform_offset_output(&c.id) => c.kind.point_ids(),
-                CurveKind::Spline { handles, .. } => handles.clone(),
+                CurveKind::Spline { handles, .. } => handles.iter().copied().flatten().collect(),
                 _ => Vec::new(),
             })
             .collect::<std::collections::BTreeSet<_>>();

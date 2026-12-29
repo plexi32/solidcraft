@@ -62,6 +62,15 @@ pub fn natural_spans(p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>> {
         .map_err(status)
 }
 
+/// The tangent at each point, per unit chord length, of the interpolation keeping those `held`
+/// gives, with continuous curvature at the others.
+pub fn fit_tangents(p: &[Vec2], held: &[Option<Vec2>], periodic: bool) -> Result<Vec<Vec2>> {
+    let held: Vec<_> = held.iter().map(|t| t.map(vec2)).collect();
+    kernel::fit_tangents(&points(p), &held, periodic)
+        .map(|tangents| tangents.into_iter().map(record_vec2).collect())
+        .map_err(status)
+}
+
 /// Validate the closure, distinct samples and chord regularity of cyclic interpolation.
 pub fn check_periodic(p: &[Vec2]) -> Result<()> {
     kernel::check_periodic(&points(p)).map_err(status)
