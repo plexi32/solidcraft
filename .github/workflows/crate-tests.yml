@@ -1,0 +1,148 @@
+# Only on this fork's test branch, never for upstream: some crates' tests on GitHub's
+# standard 16 GB runners, where the full CI runs out of memory. Two compiles at a time, with swap.
+name: Crate tests (small runner)
+on:
+  push:
+    branches: ["ci-small/spline-handles-2"]
+permissions:
+  contents: read
+concurrency:
+  group: crate-tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_CI_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "8388608"
+  SOLIDCRAFT_GPU: software
+  SOLIDCRAFT_REQUIRE_GPU: "1"
+jobs:
+  # First, alone: Clippy compiles every test target, so the long jobs start only on code that builds.
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      KIND: checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+          free -g; df -h /
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      # Memory is capped, so a build swaps instead of starving the runner, which then loses contact.
+      - name: Memory cap for builds
+        run: |
+          cat > "$RUNNER_TEMP/capped" <<'EOF'
+          #!/bin/bash
+          exec sudo systemd-run --scope -q -p MemoryHigh=12G -p MemoryMax=13G --uid="$(id -u)" --gid="$(id -g)" \
+            env HOME="$HOME" PATH="$PATH" CARGO_INCREMENTAL=0 CARGO_PROFILE_CI_DEBUG=0 CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+            CARGO_TERM_COLOR=never RUST_MIN_STACK=8388608 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/capped"
+      # HEAD is this workflow's commit and HEAD~1 the merge, whose second parent is main.
+      - name: Repository checks
+        run: |
+          failed=""
+          check() { echo "::group::$*"; if "$@"; then echo "::endgroup::"; echo "passed: $*"; else echo "::endgroup::"; echo "::error::failed: $*"; failed=1; fi; }
+          for c in "fmt --check" assets icons "licences --check" lists skills layers package-includes ui-containers ui-modules mesh-decisions "app-geometry --base $(git rev-parse HEAD~1^2)" maths-copies raw-files ui-text-ids; do
+            check cargo xtask $c
+          done
+          check bash scripts/test-format-pending.sh
+          check bash scripts/test-result-versions-pending.sh
+          (cd solidcore && cargo fmt --all --check) || { echo "::error::failed: solidcore fmt"; failed=1; }
+          test -z "$failed"
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: |
+          "$RUNNER_TEMP/capped" cargo clippy -p solidcraft-kernel-api -p solidcraft-kernel-solidcore -p solidcraft-kernel -p solidcraft-sketch -p solidcraft-doc -p solidcraft-engine -p solidcraft-ui-egui --all-targets --profile ci --locked -- -D warnings
+      - name: Clippy (solidcore)
+        if: ${{ !cancelled() }}
+        working-directory: solidcore
+        run: |
+          "$RUNNER_TEMP/capped" cargo clippy -p solidcore-kernel -p solidcore-ops --all-targets -- -D warnings
+  test:
+    name: ${{ matrix.name }}
+    needs: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: Engine library
+            kind: engine
+          - name: Design files, then window
+            kind: files
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Make room and add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /swap-extra && sudo chmod 600 /swap-extra && sudo mkswap /swap-extra && sudo swapon /swap-extra
+          free -g; df -h /
+      - name: Install a software Vulkan driver (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      # Memory is capped, so a build swaps instead of starving the runner, which then loses contact.
+      - name: Memory cap for builds
+        run: |
+          cat > "$RUNNER_TEMP/capped" <<'EOF'
+          #!/bin/bash
+          exec sudo systemd-run --scope -q -p MemoryHigh=12G -p MemoryMax=13G --uid="$(id -u)" --gid="$(id -g)" \
+            env HOME="$HOME" PATH="$PATH" CARGO_INCREMENTAL=0 CARGO_PROFILE_CI_DEBUG=0 CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" \
+            CARGO_TERM_COLOR=never RUST_MIN_STACK=8388608 "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/capped"
+      # Each set is built and run alone: together they can fill the memory.
+      - name: Tests
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          failed=""
+          tests() {
+            echo "== $*"
+            "$RUNNER_TEMP/capped" cargo nextest run "$@" --cargo-profile ci --locked --no-run || { echo "::error::build failed: $*"; failed=1; return 0; }
+            local status=0
+            rm -f target/nextest/ci/junit.xml
+            cargo nextest run "$@" --cargo-profile ci --locked --profile ci --no-tests=pass --no-fail-fast || status=$?
+            free -g; df -h /
+            if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then echo "::error::run failed ($status): $*"; failed=1; return 0; fi
+            cargo xtask known-failing --junit target/nextest/ci/junit.xml --nextest-exit "$status" || { echo "::error::tests failed: $*"; failed=1; }
+          }
+          io=(-p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source -E "package(solidcraft-ui-egui)")
+          case "$KIND" in
+            files)
+              tests -p solidcraft-doc --lib
+              tests "${io[@]}" --lib ;;
+            engine) tests -p solidcraft-engine --lib ;;
+          esac
+          test -z "$failed"
