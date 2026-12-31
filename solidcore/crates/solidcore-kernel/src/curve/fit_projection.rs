@@ -362,7 +362,7 @@ pub fn fit_tangents(points: &[Vec2], held: &[Option<Vec2>], periodic: bool) -> R
 
 fn open_tangents(p: &[Vec2], held: &[Option<Vec2>]) -> Result<Vec<Vec2>> {
     let n = p.len();
-    if n < 2 || n > MAX_CONTROLS || p.iter().any(|q| !finite(q)) {
+    if !(2..=MAX_CONTROLS).contains(&n) || p.iter().any(|q| !finite(q)) {
         return bad("invalid fit points");
     }
     if held.len() != n || held.iter().flatten().any(|t| !finite(t)) {

@@ -5937,8 +5937,7 @@ mod tests {
             assert_eq!(delete.params, Some(json!({"curve": fit, "point": handle})));
             for (label, gets) in [("Add Spline Point with Tangent Handle", true), ("Add Spline Point without Tangent Handle", false)] {
                 let item = menu.iter().find(|i| i.label == label).unwrap().clone();
-                let ctx = h.ctx.clone();
-                run_item(&mut h.app, &ctx, &item, &Target::Viewport);
+                run_item(&mut h.app, &item, Pos2::ZERO);
                 assert_eq!(read(&h).3.iter().filter(|has| !**has).count(), usize::from(!gets), "{label}");
                 assert_eq!(read(&h).3.len(), 5, "{label}");
                 h.app.run("edit.undo", json!({})).unwrap();

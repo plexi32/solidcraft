@@ -1830,7 +1830,7 @@ mod tests {
             .add_curve(
                 CurveKind::Spline {
                     pts: vec![9, 8, 3, 4, 5, 6],
-                    handles: vec![10, 11, 15, 12, 13, 14],
+                    handles: [10, 11, 15, 12, 13, 14].map(Some).to_vec(),
                     degree: 3,
                     control: false,
                     periodic: false,
