@@ -5369,7 +5369,8 @@ fn bends_at(sk: &Sketch, s: usize, k: usize) -> (Vec2, Vec2) {
     let segs = sk.exact_segs(s).unwrap();
     let cubic = |i: usize| {
         let Seg2::Cubic { p0, p1, p2, p3 } = segs[i] else { panic!("a cubic piece") };
-        (p0, p1, p2, p3, 6.0 / p0.dist(p3).powi(2))
+        let chord = p0.dist(p3);
+        (p0, p1, p2, p3, 6.0 / (chord * chord))
     };
     let (_, a1, a2, a3, fa) = cubic(k - 1);
     let (b0, b1, b2, _, fb) = cubic(k);
