@@ -572,20 +572,67 @@ pub struct SheetScene {
     /// Each section view's cutting line drawn on its parent on the sheet ([`cut_at`] picks them).
     pub cuts: Vec<CutState>,
     /// What each view whose lines are in the scene drew them from: its world state and its bodies.
-    drawn: Vec<(Arc<ModelState>, Arc<Owners>)>,
+    drawn: Vec<DrawnBodies>,
+}
+
+#[derive(Clone, Debug)]
+struct DrawnBodies {
+    view: u64,
+    frame: Option<ViewFrame>,
+    state: Arc<ModelState>,
+    owners: Arc<Owners>,
+}
+
+impl DrawnBodies {
+    /// Only a whole, unbroken projection maps straight back to these world bodies.
+    /// Sections have cut solids, details a clip and broken views a shortened map.
+    fn frame(view: &DrawnView, lines: &Drawn) -> Option<ViewFrame> {
+        if view.cut.is_some() || view.detail.is_some() || view.breaks.is_some() {
+            return None;
+        }
+        lines.frame
+    }
 }
 
 impl SheetScene {
     /// Each body the views in the scene draw, with the world state it was drawn from: what the sheet
     /// shows of the model, a deferred drawing's as it last was.
     pub fn bodies_drawn(&self) -> impl Iterator<Item = (&Arc<ModelState>, &Shown)> {
-        self.drawn.iter().flat_map(|(state, owners)| owners.bodies.iter().map(move |shown| (state, shown)))
+        self.drawn.iter().flat_map(|source| source.owners.bodies.iter().map(move |shown| (&source.state, shown)))
+    }
+
+    /// The frontmost body at a view-local paper point. Read the bodies and frame
+    /// that drew the sheet, including a held sheet, without re-evaluating the model.
+    pub(crate) fn body_under_text(&self, view: u64, point: Vec2) -> Option<&Shown> {
+        let source = self.drawn.iter().find(|source| source.view == view)?;
+        if source.owners.bodies.len() < 2 {
+            return None;
+        }
+        let frame = source.frame?;
+        let toward_eye = frame.basis().normal();
+        let at = frame.basis().to_world(frame.paper_map().unapply(point));
+        let mut nearest: Option<(f64, &Shown)> = None;
+        for shown in &source.owners.bodies {
+            let body = &source.state.bodies.get(shown.index)?.body;
+            let bounds = body.exact_bounds().ok()?;
+            let origin = at + toward_eye * ((bounds.center() - at).dot(toward_eye) + bounds.size().len() + 1.0);
+            if !body.ray_meets_exact_bounds(origin, -toward_eye) {
+                continue;
+            }
+            if let Some(hit) = body.fire_ray(origin, -toward_eye).ok()? {
+                let depth = hit.point.dot(toward_eye);
+                if nearest.is_none_or(|(front, _)| depth > front) {
+                    nearest = Some((depth, shown));
+                }
+            }
+        }
+        nearest.map(|(_, shown)| shown)
     }
 
     /// Only views whose pictures were accepted into this scene, with the model
     /// and body choices that drew them, even while the drawing is deferred.
     pub(crate) fn picture_sources(&self) -> impl Iterator<Item = (&PictureSource, &Arc<ModelState>, &[Shown])> {
-        self.drawn.iter().filter_map(|(state, owners)| Some((owners.picture.as_ref()?, state, owners.bodies.as_slice())))
+        self.drawn.iter().filter_map(|source| Some((source.owners.picture.as_ref()?, &source.state, source.owners.bodies.as_slice())))
     }
 }
 
@@ -1761,7 +1808,7 @@ fn built_sheet(
                 (lines, shows)
             }
         };
-        owners.extend(lines.owners.clone().map(|of| (*id, choice, of)));
+        owners.extend(lines.owners.clone().map(|of| (*id, choice, of, DrawnBodies::frame(view, &lines))));
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
@@ -1860,7 +1907,11 @@ fn built_sheet(
     // Each drawn view's bodies with the world state of the session it drew from: a view that draws its
     // parts apart has its copy's, as the sheet shows them.
     let state_of = |choice: &Choice| Some(shown.get(choice)?.as_ref().ok()?.state.clone());
-    let owned = owners.into_iter().filter(|(id, ..)| in_scene(&views, *id)).filter_map(|(_, choice, of)| Some((state_of(&choice)?, of))).collect();
+    let owned = owners
+        .into_iter()
+        .filter(|(id, ..)| in_scene(&views, *id))
+        .filter_map(|(view, choice, owners, frame)| Some(DrawnBodies { view, frame, state: state_of(&choice)?, owners }))
+        .collect();
     // Only a view that drew and fit the scene is as it says: one the sheet left out is not current.
     let recorded = if from_copy {
         Vec::new()
@@ -1995,7 +2046,15 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
     let (scene, objects) = (Arc::unwrap_or_clone(shown.scene), shown.objects.to_vec());
     // Each view in the scene as it was last drawn, from the world state it was drawn from.
     let entries = &s.drawing_scenes.views;
-    let drawn_from = |view: &ViewState| entries.get(&view.view).and_then(|entry| Some((entry.state.clone(), entry.drawn.owners.clone()?)));
+    let drawn_from = |view: &ViewState| {
+        let entry = entries.get(&view.view)?;
+        Some(DrawnBodies {
+            view: view.view,
+            frame: DrawnBodies::frame(&entry.view, &entry.drawn),
+            state: entry.state.clone(),
+            owners: entry.drawn.owners.clone()?,
+        })
+    };
     let drawn = shown.views.iter().filter(|view| view.status == Status::Drawn).filter_map(drawn_from).collect();
     let (dimensions, notes, balloons, tables) = (shown.dimensions, shown.notes, shown.balloons, shown.tables);
     Ok(SheetScene {

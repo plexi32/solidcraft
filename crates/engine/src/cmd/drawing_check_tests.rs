@@ -452,6 +452,45 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
     assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
 }
 
+/// The upper box starts at paper y=158.5. The lower box ends at 153.5:
+/// at offset -10 the text is wholly on the lower face, without touching an edge.
+#[test]
+fn dimension_text_on_its_own_views_lines_or_another_body_is_listed() {
+    for style in ["unlit_visible", "visible", "shaded"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":100,"width":30,"height":40,"body_name":"Upper","corner":[0,0,80]}));
+        run(&mut s, "solid.box", json!({"length":100,"width":30,"height":70,"body_name":"Lower"}));
+        if style == "visible" {
+            // A third body behind Upper must not claim text on its front face.
+            run(&mut s, "solid.box", json!({"length":80,"width":20,"height":35,"body_name":"Rear","corner":[10,50,82]}));
+        }
+        run(&mut s, "drawing.create", json!({"omit_first_sheet_title_block":true}));
+        let view = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:2","visual_style":style}))["view"].clone();
+        let mut add = |bottom: i32, offset: f64| {
+            let kind = json!({"linear":{"a":[0,0,bottom],"b":[100,0,80],"direction":"horizontal"}});
+            run(&mut s, "drawing.dimension.add", json!({"view":view,"kind":kind,"offset_mm":offset}))["dimension"].clone()
+        };
+        let other = add(80, -10.0);
+        let edge = add(80, -2.5);
+        // Text inside the measured body, in the gap, or over either of two
+        // measured bodies belongs there. Extension lines may cross the model.
+        add(80, 5.0);
+        add(80, -5.0);
+        add(70, -10.0);
+        let reply = checked(&mut s, json!({}));
+        let mut expected = vec![named("dimension", &other)];
+        if style != "shaded" {
+            expected.push(named("dimension", &edge));
+        }
+        expected.sort();
+        assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{style}: {reply}");
+        let findings = reply["findings"].as_array().unwrap();
+        let lower = findings.iter().find(|f| f["object"]["id"] == other).unwrap();
+        assert!(lower["why"].as_str().unwrap().contains("Lower"), "{reply}");
+        assert!(of_kind(&reply, "unmeasurable").is_empty(), "{reply}");
+    }
+}
+
 /// A revolved section lies over its parent view on purpose (#37702), so the two are not listed as
 /// overlapping, nor is a dimension of either as lying over the other. A removed one put over a view is,
 /// as any view would be.
