@@ -68,6 +68,26 @@ fn cad() -> (TsRuntime, Arc<AtomicU64>) {
     (rt(p), calls)
 }
 
+/// A number JSON cannot hold is refused at the call, also when it is boxed (`new Number(NaN)`, which
+/// JSON writes as null after the check has passed it by) and when the profile has a function named
+/// `isFinite` (which replaces the global the check once called, and so called itself).
+#[test]
+fn a_non_finite_number_is_refused_boxed_or_with_a_host_function_named_is_finite() {
+    let r = rt(TsProfile::new(limits())
+        .function("sink", |_, args| Ok(Json::Array(args.to_vec())))
+        .function("isFinite", |_, args| Ok(Json::Array(args.to_vec()))));
+    let refused = |src: &str| match error(&r, src) {
+        ScriptError::Runtime { message, .. } => message,
+        other => panic!("{src}: {other:?}"),
+    };
+    assert!(refused("sink({ a: new Number(NaN) })").contains("sink: `a` is NaN"));
+    assert!(refused("sink({ a: new Number(-Infinity) })").contains("sink: `a` is -Infinity"));
+    assert!(refused("sink({ a: NaN })").contains("sink: `a` is NaN"));
+    // Finite numbers, boxed or not, still go through as numbers, and the host's own `isFinite` is reached once.
+    assert_eq!(value(&r, "sink({ a: new Number(7), b: 1.5 })"), json!([{"a": 7, "b": 1.5}]));
+    assert_eq!(value(&r, "isFinite(5)"), json!([5]));
+}
+
 #[test]
 fn types_are_blanked_and_the_last_expression_is_the_value() {
     let r = plain();
@@ -137,6 +157,68 @@ fn a_command_error_is_catchable_and_uncaught_names_the_line() {
 }
 
 #[test]
+fn async_functions_and_then_callbacks_run_and_their_failures_fail_the_run() {
+    let (r, calls) = cad();
+    value(&r, "async function main() { await 1; solid.box({ length: 2 }); }\nmain();");
+    value(&r, "Promise.resolve().then(() => { solid.box({ length: 2 }); }); 1");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // A promise as the last expression is what it resolves to.
+    assert_eq!(value(&r, "async function main() { await 1; return 7; }\nmain()"), json!(7));
+    // A rejection the script handles is its own business.
+    assert_eq!(value(&r, "async function f() { throw new Error('no'); }\nf().catch(() => 1)"), json!(1));
+    assert_eq!(value(&r, "const p = Promise.reject(new Error('no'));\np.catch(() => {});\n2"), json!(2));
+    // One nobody handles fails the run, at its line, whether or not the script's value is that promise.
+    for src in
+        ["async function f() {\n  throw new Error('boom');\n}\nf();\n'done'", "1;\nPromise.resolve().then(() => { throw new Error('boom'); });"]
+    {
+        match error(&r, src) {
+            ScriptError::Runtime { line, message, .. } => {
+                assert_eq!(line, Some(2), "{src}");
+                assert!(message.contains("boom"), "{message}");
+            }
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    match error(&r, "const main = async () => {\n  await null;\n  solid.box({});\n};\nmain();") {
+        ScriptError::Command { line, command, .. } => assert_eq!((line, command.as_str()), (Some(3), "solid.box")),
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "Promise.reject(null); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // `reject` under another name.
+    match error(&r, "new Promise((ok, fail) => fail(null)); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // One more than are kept, and the kept ones handled afterwards: the extra one still fails.
+    let many = "const all = [];\nfor (let i = 0; i <= 10000; i++) all.push(Promise.reject(new Error('x')));\n\
+                all.slice(0, 10000).reverse().forEach((p) => p.catch(() => {}));\n1";
+    match error(&r, many) {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("10000 rejected"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // A rejection still kept when something else ends the run goes with the run.
+    match error(&r, "Promise.reject(new Error('first'));\nthrow new Error('second');") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("second"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "new Promise(() => {})") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("never settles"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn promise_jobs_stay_within_the_limits() {
+    let (r, _) = cad();
+    assert_eq!(limit_of(error(&r, "function again() { Promise.resolve().then(again); }\nagain()")), Limit::Operations);
+    assert_eq!(limit_of(error(&r, "async function f() { await 1; for (;;) {} }\nf()")), Limit::Operations);
+    assert!(matches!(error(&r, "async function f() { await 1; refuse(); }\nf().catch(() => 1)"), ScriptError::Refused { .. }));
+}
+
+#[test]
 fn a_refusal_ends_the_run_whatever_the_script_catches() {
     let (r, _) = cad();
     let e = error(&r, "let n = 0; try { refuse() } catch (e) { n = 1 } finally { n = 2 } n");
@@ -188,6 +270,28 @@ fn deep_recursion_and_huge_allocations_are_limits_not_crashes() {
     assert_eq!(value(&r, "1 + 1"), json!(2));
 }
 
+/// Small objects fill the heap to its last bytes. The engine then has no room for its "out of memory"
+/// error and throws null in its place, which is no mistake of the script (#40535).
+#[test]
+fn a_heap_full_of_small_objects_is_the_memory_limit() {
+    let r = plain();
+    for src in [
+        "let p: any = null; for (;;) p = { p }",
+        // What a function held is free again when its error is read.
+        "function fill() { let p: any = null; for (;;) p = { p } } fill()",
+        "let p: any = null; for (let i = 0; ; i++) { if (i < 0) throw new Error('negative'); p = { p } }",
+    ] {
+        assert_eq!(limit_of(error(&r, src)), Limit::Memory, "{src}");
+    }
+    // A null the script throws itself stays one.
+    for src in ["throw null", "const nothing: any = null; if (nothing === null) throw nothing"] {
+        match error(&r, src) {
+            ScriptError::Runtime { message, .. } => assert!(message.contains("uncaught thrown value null"), "{src}: {message}"),
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn stop_and_the_wall_time_cancel() {
     let r = plain();
@@ -200,6 +304,56 @@ fn stop_and_the_wall_time_cancel() {
     let slow = rt(TsProfile::new(TsLimits { wall_ms: 50, ..limits() }));
     let e = slow.run("for (;;) {}", &Run::new().clock_ms(move || t.fetch_add(10, Ordering::Relaxed))).err();
     assert_eq!(e, Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }));
+}
+
+/// What a run printed before it was ended (the wall time, Stop, the output limit, its own throw)
+/// is left where the host asked for it, never more than the output limit.
+/// JSON writes an error as `{}`, NaN as `null` and a function as nothing, and refuses a BigInt:
+/// none of that tells a script's author what they printed.
+#[test]
+fn printing_says_what_json_would_hide() {
+    let (r, _) = cad();
+    let out = |src: &str| match r.run(src, &Run::new()) {
+        Ok(o) => o.output,
+        Err(e) => panic!("{src}\nfailed: {e}"),
+    };
+    assert_eq!(
+        out("console.log(new Error('boom'), [new RangeError('far')], { why: new TypeError('no') })"),
+        "Error: boom [\"RangeError: far\"] {\"why\":\"TypeError: no\"}\n"
+    );
+    let caught = out("try { solid.box({}) } catch (e) { console.log(e) }");
+    assert!(caught.starts_with("CommandError: solid.box") && caught.contains("positive length"), "{caught}");
+    assert_eq!(out("console.log(NaN, -Infinity, [1 / 0], 10n, { big: 2n })"), "NaN -Infinity [\"Infinity\"] 10 {\"big\":\"2\"}\n");
+    assert_eq!(out("console.log(() => 1, Symbol('s'), undefined, null, { a: 1 })"), "[function] Symbol(s) undefined null {\"a\":1}\n");
+    // What printed before still prints: a proxy that refuses to say its prototype, and a `toJSON`
+    // that gives nothing on an object with no words of its own.
+    let odd = "const p = new Proxy({ a: 1 }, { getPrototypeOf() { throw new Error('no'); } });\n\
+               const bare = Object.create(null);\nbare.toJSON = () => undefined;\nconsole.log(p, bare)";
+    assert_eq!(out(odd), "{\"a\":1} undefined\n");
+}
+
+#[test]
+fn a_run_that_is_ended_leaves_what_it_printed() {
+    let r = rt(TsProfile::new(TsLimits { wall_ms: 50, output_bytes: 64, ..limits() }));
+    let kept = |source: &str, run: Run| {
+        let kept = Arc::new(std::sync::Mutex::new(String::new()));
+        let e = r.run(source, &run.keep_failed_output(kept.clone())).err();
+        let text = crate::run::lock(&kept).clone();
+        (e, text)
+    };
+    let still = || Run::new().clock_ms(|| 0);
+    let tick = AtomicU64::new(0);
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", Run::new().clock_ms(move || tick.fetch_add(10, Ordering::Relaxed)));
+    assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }), "pair 1\n"));
+    // Stop pressed a few checks in, once the script has printed: one there from the start ends it before.
+    let checks = AtomicU64::new(0);
+    let stop = move || checks.fetch_add(1, Ordering::Relaxed) >= 5;
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", still().stop_when(stop));
+    assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Stop }), "pair 1\n"));
+    let (e, text) = kept("for (;;) console.log('0123456789')", still());
+    assert_eq!((e.map(limit_of), text), (Some(Limit::Output), "0123456789\n".repeat(5)));
+    let (e, text) = kept("console.log('pair 1'); throw new Error('stop')", still());
+    assert!(matches!(e, Some(ScriptError::Runtime { .. })) && text == "pair 1\n", "{e:?} {text}");
 }
 
 #[test]
@@ -286,6 +440,67 @@ fn a_host_function_knows_the_script_line_that_called_it() {
     // Through a prelude function, the script's own call site.
     assert_eq!(value(&r, "\n\nviaPrelude()"), json!([3, 1]));
     assert_eq!(value(&r, "atLoad"), Json::Null);
+}
+
+#[test]
+fn stripping_optional_markers_skips_spaces_and_comments() {
+    let r = plain();
+    for src in [
+        "function f(x ?) { return x } f(7)",
+        "function f(x? /*c*/: number) { return x } f(7)",
+        "class C { x ?; y ? /*c*/: number = 7 } new C().y",
+        "class C { f /* ? */ ? /*c*/() { return 7 } } new C().f()",
+        "class C { ['x'] ?; ['f'] ?() { return 7 } } new C().f()",
+    ] {
+        assert_eq!(value(&r, src), json!(7));
+    }
+}
+
+#[test]
+fn stripping_this_takes_the_comma_after_a_comment() {
+    let r = plain();
+    assert_eq!(value(&r, "function f(this: void /*,*/, n: number) { return n } f(7)"), json!(7));
+    assert_eq!(value(&r, "function f(this: void // ,\n, n: number) { return n } f(7)"), json!(7));
+}
+
+#[test]
+fn stripping_type_specifiers_keeps_the_value_and_its_offset() {
+    // Scripts do not load modules. Check a mixed export in the stripped source.
+    let src = "const b = 7; export { type A /*,*/, b };";
+    let js = strip(src).unwrap();
+    assert_eq!(js.split_whitespace().collect::<String>(), "constb=7;export{b};");
+    assert_eq!(js.rfind("b };"), src.rfind("b };"));
+    assert_eq!(value(&plain(), "import {type A /*,*/, type B} from 'm'; 7"), json!(7));
+    assert!(strip("import {type A /*,*/, b} from 'm'").unwrap_err().message.contains("can't import"));
+}
+
+#[test]
+fn stripping_a_multiline_return_type_keeps_the_arrow_and_body_in_place() {
+    let r = plain();
+    for br in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let src = format!("const f = (x: number):{br} number => x + 1; f(6)");
+        let js = strip(&src).unwrap();
+        assert_eq!(js.find(br), src.find(br));
+        assert_eq!(js.find("=> x + 1"), src.find("=> x + 1"));
+        assert_eq!(value(&r, &src), json!(7));
+    }
+    assert_eq!(value(&r, "const f = () /*\n*/: number => 7; f()"), json!(7));
+    // There is room for ')' and one three-byte space in the two UTF-16 units of 'éé'.
+    let wide = "const f = ():\néé=>7; f()";
+    let js = strip(wide).unwrap();
+    assert_eq!(js.find("=>7"), wide.find("=>7"));
+    assert_eq!(js.encode_utf16().count(), wide.encode_utf16().count());
+    assert_eq!(value(&r, wide), json!(7));
+    // A single wide character leaves no room for padding in UTF-16. QuickJS counts bytes.
+    let profile = TsProfile::new(limits()).function("where", |call, _| Ok(json!(call.position.map(|(l, c)| [l, c]))));
+    let src = "const f = ():\n数=>where(); f()";
+    assert_eq!(value(&rt(profile), src), json!([2, 6]));
+}
+
+#[test]
+fn stripping_implements_ignores_the_word_in_comments() {
+    let src = "class C /* implements */ implements /* implements */ I {} new C() instanceof C";
+    assert_eq!(value(&plain(), src), json!(true));
 }
 
 #[test]

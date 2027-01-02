@@ -508,7 +508,34 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             min_dist = min2(min_dist, dist_es);
             min_dist = min2(min_dist, dist_ee);
 
-            if min_dist < self.base.best_answer_so_far_sq {
+            // (not upstream) The end points nearest each other are points of both curves, so
+            // within the reach they are the answer. The bound alone, with no solution to
+            // show for it, would refuse every one farther apart than they are.
+            if self.base.solution_requested == SolutionRequested::AnyWithin {
+                let ends = [
+                    (dist_ss, ivl1.min(), ivl2.min()),
+                    (dist_se, ivl1.min(), ivl2.max()),
+                    (dist_es, ivl1.max(), ivl2.min()),
+                    (dist_ee, ivl1.max(), ivl2.max()),
+                ];
+                if let Some((_, t1, t2)) = ends.into_iter().find(|end| end.0 == min_dist) {
+                    let mut solution: Solution<O> = Solution::new();
+                    solution.solution_type = SolutionType::SingleValue;
+                    solution.nodes[0] = branch[0];
+                    solution.nodes[1] = branch[1];
+                    solution.num_variables = 2;
+                    solution.start.solution_value = sqrt(min_dist);
+                    solution.start.parameters[0] = t1;
+                    solution.start.parameters[1] = t2;
+                    solution.num_objects = 2;
+                    solution.objects[0] = handles[0];
+                    solution.objects[1] = handles[1];
+                    self.add_sorted_solution(&solution, SortKey::ByValueWithParameter, true)?;
+                }
+                if self.base.is_answered() {
+                    return Ok(needs_more_subdivision);
+                }
+            } else if min_dist < self.base.best_answer_so_far_sq {
                 self.base.best_answer_so_far_sq = min_dist;
             }
 
@@ -894,6 +921,22 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             guesses2.push(ivl2.evaluate(0.5));
         }
 
+        // (not upstream, #36885) Where the first curve runs along the second at its
+        // midPoint the crossing equations are singular, and the solve ends at its guess. Such
+        // a guess is no crossing to an accuracy of its own, so look from either side of it,
+        // too: a curve that dips across the second crosses it on both sides.
+        let side_guesses = guesses1.len();
+        if op == Op::SurfaceProjectedIntersect && self.crossing_accuracy.is_some() {
+            for part in [0.25, 0.75] {
+                guesses1.push(ivl1.evaluate(part));
+                guesses2.push(ivl2.evaluate(0.5));
+            }
+        }
+        let solve_tol = match (op, self.crossing_accuracy) {
+            (Op::SurfaceProjectedIntersect, Some(accuracy)) => accuracy,
+            _ => tol,
+        };
+
         // for operation SM_SO_SIGNED_PIVOT_MINIMIZE
         if op == Op::SignedPivotMinimize {
             // Try to get a better guess point for this operation.
@@ -947,7 +990,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
 
         // for every guess point
         let local_solver_op = op;
-        for (&g1, &g2) in guesses1.iter().zip(&guesses2) {
+        for (guess, (&g1, &g2)) in guesses1.iter().zip(&guesses2).enumerate() {
             // call LocalCurveSolve (status ignored upstream; passed on as the fork,
             // tangency-labs/smlib 8311f8e)
             let result = if local_solver_op == Op::ProjectedMinimize {
@@ -972,16 +1015,25 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
                     curve2,
                     &ivl2,
                     local_solver_op,
-                    tol,
+                    solve_tol,
                     Some(self.base.at_distance),
                     opt_slice,
                     [g1, g2],
                     handles,
                 )
             };
-            let found = match result? {
-                (true, s) => Some(s),
-                (false, _) => None,
+            let found = match result {
+                Ok((true, s)) => Some(s),
+                Ok((false, _)) => None,
+                // a side guess only adds crossings: one that fails finds none
+                Err(e)
+                    if op == Op::SurfaceProjectedIntersect
+                        && guess >= side_guesses
+                        && !e.is_unported_or_cancelled() =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
             };
 
             // when a solution was found
@@ -1206,6 +1258,10 @@ fn min_signed_angle_into<O: SolutionObject>(
 pub struct CurveSolveOptions<'a, O> {
     /// `cpdOptTargetDistance`: the target distance of [`SolverOperation::AtDistance`]
     /// (required there), else the limit a minimum must be below (a maximum above).
+    /// For [`SolverOperation::SurfaceProjectedIntersect`] (not upstream) the accuracy a
+    /// crossing must solve to: `|F0| + |F1|`, the parts of the gap along the surface's
+    /// two directions. `dist_tol` then only widens the search; with `None` it is the
+    /// accuracy, too.
     pub target_distance: Option<f64>,
     /// `cpOptVectors` (`None` = null): see [`SolverOperation`] for their meaning per
     /// operation.
@@ -1638,6 +1694,7 @@ impl Curve {
                 })?;
                 gs.base.set_at_distance(target);
             }
+            Op::SurfaceProjectedIntersect => gs.crossing_accuracy = opts.target_distance,
             Op::SignedDirectedMinimize | Op::Signed3dDirectedMinimize => {
                 if let Some(t) = opts.target_distance {
                     best_answer_so_far_sq = t * t.abs();
@@ -1668,6 +1725,22 @@ impl Curve {
             },
             &mut sols,
         )?;
+
+        // Not upstream (solidcraft#42337): the leaf solves drop a span pair neither of whose
+        // guesses converges, so the answer is searched for a nearer pair of points.
+        if op == Op::Minimize && !same_curve {
+            let spans = [cache1.curve(), cache2.curve()];
+            super::closest_pair::improve(
+                k,
+                [self, other],
+                spans,
+                [interval, other_interval],
+                opts.handles,
+                opts.target_distance,
+                dist_tol,
+                &mut sols,
+            )?;
+        }
 
         // A rejected pair is still a feasible witness. Do not claim a global
         // minimum farther than a point that the search itself evaluated.

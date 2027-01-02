@@ -22,13 +22,21 @@ pub struct Env {
     pub local_appdata: Option<PathBuf>,
     pub xdg_config: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    pub atomcode_home: Option<PathBuf>,
 }
 
 impl Env {
     pub fn from_process() -> Env {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("HOME").or_else(|| var("USERPROFILE"));
-        Env { home, appdata: var("APPDATA"), local_appdata: var("LOCALAPPDATA"), xdg_config: var("XDG_CONFIG_HOME"), codex_home: var("CODEX_HOME") }
+        Env {
+            home,
+            appdata: var("APPDATA"),
+            local_appdata: var("LOCALAPPDATA"),
+            xdg_config: var("XDG_CONFIG_HOME"),
+            codex_home: var("CODEX_HOME"),
+            atomcode_home: var("ATOMCODE_HOME"),
+        }
     }
 
     /// `$XDG_CONFIG_HOME`, else `~/.config`.
@@ -55,17 +63,21 @@ enum Shape {
     /// Zed's `settings.json`: `"context_servers": {name: {"command": exe, "args": [...]}}`.
     Zed,
     /// OpenCode: `"mcp": {name: {"type": "local", "command": [exe, ...], "enabled": true}}`.
+    /// OpenCode V2 also reads `"mcp": {"servers": {name: ...}}` (see [`opencode_v2_list`]).
     OpenCode,
     /// Codex: `[mcp_servers.name]` with `command` and `args`, in `config.toml`.
     Codex,
     /// Muse Code: `"mcpServers"` with `"type": "stdio"`; a new file also needs `"schema_version": 1`.
     Muse,
+    /// AtomCode's `mcp.json`: as `McpServers`. An older file may name the list `"servers"`, and
+    /// AtomCode refuses a file that has both, so that list is used when it is there.
+    AtomCode,
 }
 
 impl Shape {
     fn list_key(self) -> &'static str {
         match self {
-            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot | Shape::Muse => "mcpServers",
+            Shape::McpServers | Shape::ClaudeCode | Shape::Copilot | Shape::Muse | Shape::AtomCode => "mcpServers",
             Shape::VsCode => "servers",
             Shape::Zed => "context_servers",
             Shape::OpenCode => "mcp",
@@ -75,7 +87,7 @@ impl Shape {
 
     fn entry(self, exe: &str, args: &[&str]) -> Value {
         match self {
-            Shape::McpServers | Shape::Zed | Shape::Codex => json!({"command": exe, "args": args}),
+            Shape::McpServers | Shape::Zed | Shape::Codex | Shape::AtomCode => json!({"command": exe, "args": args}),
             Shape::ClaudeCode | Shape::VsCode | Shape::Muse => json!({"type": "stdio", "command": exe, "args": args}),
             Shape::Copilot => json!({"type": "local", "command": exe, "args": args, "tools": ["*"]}),
             Shape::OpenCode => {
@@ -94,10 +106,40 @@ struct Target {
 }
 
 /// The names `--client` takes.
-pub const CLIENTS: &[&str] =
-    &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse"];
+pub const CLIENTS: &[&str] = &[
+    "opencode",
+    "claude-desktop",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini",
+    "copilot",
+    "windsurf",
+    "zed",
+    "vscode",
+    "muse",
+    "atomcode",
+    "antigravity",
+];
 
-/// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`.
+/// The command that starts the Flatpak's CLI from outside its sandbox, where `/app` does not exist.
+const FLATPAK: &str = "flatpak";
+
+/// What [`FLATPAK`] needs before the CLI's own arguments.
+const FLATPAK_RUN: [&str; 3] = ["run", "--command=solidcraft-cli", solidcraft_io::APP_ID];
+
+/// What the command `exe` needs before the CLI's own arguments.
+fn lead(exe: &str) -> &'static [&'static str] {
+    if exe == FLATPAK { &FLATPAK_RUN } else { &[] }
+}
+
+/// The arguments for the command `exe` that make it run the CLI with `args`.
+fn full_args<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
+    lead(exe).iter().chain(args).copied().collect()
+}
+
+/// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`, each with the
+/// CLI's own arguments ([`full_args`] adds what the command needs before them).
 fn servers(live: bool) -> Vec<(&'static str, Vec<&'static str>)> {
     let mut v = vec![("solidcraft", vec!["mcp"])];
     if live {
@@ -124,11 +166,20 @@ integration is off, or another file is there), so no assistant was changed; see 
 /// The command to write into a client's configuration for the CLI at `cli`. An AppImage runs from
 /// a mount (`$APPDIR`) that goes away with the window, so a CLI inside it is replaced by the
 /// wrapper AppRun keeps in `~/.local/bin`, which starts the AppImage file itself (#26432). `None`:
-/// there is no such wrapper, so there is no path worth registering.
+/// there is no such wrapper, so there is no path worth registering. A Flatpak's `/app` exists only
+/// inside its sandbox, so the assistants on the computer get [`FLATPAK`] instead (#6953).
 pub fn lasting_cli(cli: &str) -> Option<String> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if in_flatpak(cli, var("FLATPAK_ID").is_some()) {
+        return Some(FLATPAK.to_owned());
+    }
     let bin = var("XDG_BIN_HOME").or_else(|| var("HOME").map(|h| h.join(".local/bin")));
     lasting_in(cli, var("APPDIR").as_deref(), bin.as_deref())
+}
+
+/// Whether the CLI at `cli` is the one inside a Flatpak's sandbox.
+fn in_flatpak(cli: &str, sandboxed: bool) -> bool {
+    sandboxed && Path::new(cli).starts_with("/app")
 }
 
 fn lasting_in(cli: &str, appdir: Option<&Path>, bin: Option<&Path>) -> Option<String> {
@@ -259,6 +310,16 @@ fn detect(env: &Env, only: Option<&str>) -> Vec<Target> {
         // on every system: https://meta-models.github.io/muse-code-sdk/next/guides/extend/mcp-servers/
         add(&mut v, "muse", env.config_home().map(|c| c.join("muse")), "settings.json", Shape::Muse);
     }
+    if want("atomcode") {
+        add(&mut v, "atomcode", env.atomcode_home.clone().or_else(|| env.in_home(".atomcode")), "mcp.json", Shape::AtomCode);
+    }
+    if want("antigravity") {
+        // Current Antigravity keeps global settings in `~/.gemini/config/mcp_config.json`;
+        // older installs used `~/.gemini/antigravity/mcp_config.json` (often symlinked to the
+        // new file after migration). Prefer `.gemini/config` so migrated installs get one target.
+        let dir = env.in_home(".gemini/config").filter(|d| d.is_dir()).or_else(|| env.in_home(".gemini/antigravity"));
+        add(&mut v, "antigravity", dir, "mcp_config.json", Shape::McpServers);
+    }
     v
 }
 
@@ -272,7 +333,7 @@ enum Verdict {
     Add,
     /// The entry is what setup would write.
     Same,
-    /// The entry is ours with an older path to the CLI: update it.
+    /// The entry is ours with an older command for the CLI: update it.
     Stale,
     /// Something the user wrote or changed: leave it.
     Custom,
@@ -305,24 +366,29 @@ fn command_and_args(entry: &Value) -> Option<(String, Vec<String>)> {
 fn judge(existing: Option<&Value>, exe: &str, args: &[&str]) -> Verdict {
     let Some(existing) = existing else { return Verdict::Add };
     let Some((cmd, got)) = command_and_args(existing) else { return Verdict::Custom };
-    if got != args {
-        return Verdict::Custom;
-    }
-    if cmd == exe {
+    if cmd == exe && got == full_args(exe, args) {
         Verdict::Same
-    } else if is_solidcraft_cli(&cmd) {
+    } else if (is_solidcraft_cli(&cmd) || cmd == FLATPAK) && got == full_args(&cmd, args) {
         Verdict::Stale
     } else {
         Verdict::Custom
     }
 }
 
-/// `existing` with its command replaced by `exe`, every other field kept.
-fn with_command(existing: &Value, exe: &str) -> Value {
+/// `existing` with its command replaced by `exe` running the CLI with `args`, every other field kept.
+fn with_command(existing: &Value, exe: &str, args: &[&str]) -> Value {
     let mut v = existing.clone();
+    let args = full_args(exe, args);
     match v.get_mut("command") {
-        Some(Value::Array(a)) if !a.is_empty() => a[0] = json!(exe),
-        Some(c) => *c = json!(exe),
+        Some(Value::Array(a)) => {
+            a.clear();
+            a.push(json!(exe));
+            a.extend(args.into_iter().map(Value::from));
+        }
+        Some(c) => {
+            *c = json!(exe);
+            v["args"] = json!(args);
+        }
         None => {}
     }
     v
@@ -472,7 +538,9 @@ fn insert_member(text: &mut String, obj: &Obj, key: &str, value: &Value) {
     match obj.members.last() {
         Some(last) => text.insert_str(last.val.1, &format!(",\n{member_indent}{member}")),
         None => {
-            let inner = format!("\n{member_indent}{member}\n{closing_indent}");
+            // An object with no members can still hold the user's comments.
+            let kept = text.get(obj.open + 1..obj.close).unwrap_or_default().trim_end();
+            let inner = format!("{kept}\n{member_indent}{member}\n{closing_indent}");
             text.replace_range(obj.open + 1..obj.close, &inner);
         }
     }
@@ -488,7 +556,23 @@ fn remove_member(text: &mut String, obj: &Obj, i: usize) {
     {
         text.replace_range(prev.val.1..m.val.1, "");
     } else {
-        text.replace_range(obj.open + 1..obj.close, "");
+        // The only member. Comments around it stay.
+        let before = text.get(obj.open + 1..m.key_at).unwrap_or_default().trim_end();
+        // A comma after the entry goes with it, also behind a comment.
+        let mut after = text.get(m.val.1..obj.close).unwrap_or_default().to_string();
+        let comma = skip_ws(text.as_bytes(), m.val.1).ok().filter(|&i| text.as_bytes().get(i) == Some(&b','));
+        if let Some(i) = comma {
+            after.remove(i - m.val.1);
+        }
+        let after = after.trim();
+        let rest = if after.is_empty() && before.is_empty() {
+            String::new()
+        } else {
+            let closing_indent = line_indent(text, obj.open);
+            let gap = if after.is_empty() { "" } else { "\n" };
+            format!("{before}{gap}{after}\n{closing_indent}")
+        };
+        text.replace_range(obj.open + 1..obj.close, &rest);
     }
 }
 
@@ -512,15 +596,74 @@ enum Mode {
     Remove,
 }
 
+/// Where OpenCode V2 keeps its servers: the object at `mcp.servers`, if the `mcp` object at `mcp`
+/// has one. With a `"type"` of `"local"` or `"remote"`, or with only an on/off `"enabled"`, it is
+/// instead a V1 server that is named `servers`, which is how OpenCode tells them apart.
+fn opencode_v2_list(text: &str, mcp: usize) -> Result<Option<usize>, String> {
+    let b = text.as_bytes();
+    let Some(open) = scan_object(b, mcp, 0)?.members.iter().find(|m| m.key == "servers").map(|m| m.val.0) else { return Ok(None) };
+    if b.get(open) != Some(&b'{') {
+        return Ok(None);
+    }
+    let list = scan_object(b, open, 0)?;
+    let value = |key: &str| {
+        let m = list.members.iter().find(|m| m.key == key)?;
+        serde_json::from_str::<Value>(text.get(m.val.0..m.val.1)?).ok()
+    };
+    let v1_server = match value("type") {
+        Some(kind) => matches!(kind.as_str(), Some("local" | "remote")),
+        None => value("enabled").is_some_and(|v| v.is_boolean()),
+    };
+    Ok((!v1_server).then_some(open))
+}
+
+/// Whether the object at `list` has a member `name`.
+fn has_member(text: &str, list: usize, name: &str) -> Result<bool, String> {
+    Ok(scan_object(text.as_bytes(), list, 0)?.members.iter().any(|m| m.key == name))
+}
+
+/// Set (or take out) the entry `name` in the object at `list`, `new` being what setup writes.
+/// `None`: there was none to take out.
+fn edit_entry(text: &mut String, list: usize, name: &str, new: &Value, exe: &str, args: &[&str], mode: Mode) -> Result<Option<Change>, String> {
+    let obj = scan_object(text.as_bytes(), list, 0)?;
+    let existing = obj.members.iter().find(|m| m.key == name);
+    let parsed = existing.and_then(|m| serde_json::from_str::<Value>(text.get(m.val.0..m.val.1).unwrap_or_default()).ok());
+    // An entry that is not even valid JSON (a comment inside it) is the user's.
+    let verdict = match (existing, &parsed) {
+        (Some(_), None) => Verdict::Custom,
+        _ => judge(parsed.as_ref(), exe, args),
+    };
+    Ok(Some(match (verdict, existing) {
+        (Verdict::Add, _) if mode == Mode::Remove => return Ok(None),
+        (Verdict::Same | Verdict::Stale, Some(_)) if mode == Mode::Remove => {
+            let at = obj.members.iter().position(|m| m.key == name).unwrap_or(0);
+            remove_member(text, &obj, at);
+            Change::Removed
+        }
+        (Verdict::Add, _) => {
+            insert_member(text, &obj, name, new);
+            Change::Added
+        }
+        (Verdict::Stale, Some(m)) => {
+            let updated = with_command(parsed.as_ref().unwrap_or(new), exe, args);
+            let indent = line_indent(text, m.val.0);
+            text.replace_range(m.val.0..m.val.1, &pretty_at(&updated, &indent));
+            Change::Updated
+        }
+        (Verdict::Same, _) => Change::Unchanged,
+        _ => Change::Custom,
+    }))
+}
+
 /// Set the entries in the JSON text, in the object under the top-level `list_key`.
 fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode) -> Result<Vec<(&'static str, Change)>, String> {
     let mut out = Vec::new();
-    let key = shape.list_key();
     if text.trim().is_empty() {
         // Muse Code refuses to start with a settings file that has no `schema_version`.
         *text = if shape == Shape::Muse { "{\n  \"schema_version\": 1\n}\n".into() } else { "{}\n".into() };
     }
     let root = root_object(text)?;
+    let key = if shape == Shape::AtomCode && root.members.iter().any(|m| m.key == "servers") { "servers" } else { shape.list_key() };
     // The list object: found, or created holding nothing yet.
     let list_open = match root.members.iter().find(|m| m.key == key) {
         Some(m) if text.as_bytes().get(m.val.0) == Some(&b'{') => m.val.0,
@@ -533,36 +676,27 @@ fn edit_json(text: &mut String, shape: Shape, exe: &str, live: bool, mode: Mode)
         }
     };
     for (name, args) in servers(live) {
-        let new = shape.entry(exe, &args);
-        let obj = scan_object(text.as_bytes(), list_open, 0)?;
-        let existing = obj.members.iter().find(|m| m.key == name);
-        let parsed = existing.and_then(|m| serde_json::from_str::<Value>(text.get(m.val.0..m.val.1).unwrap_or_default()).ok());
-        // An entry that is not even valid JSON (a comment inside it) is the user's.
-        let verdict = match (existing, &parsed) {
-            (Some(_), None) => Verdict::Custom,
-            _ => judge(parsed.as_ref(), exe, &args),
+        let mut new = shape.entry(exe, &full_args(exe, &args));
+        let native = if shape == Shape::OpenCode { opencode_v2_list(text, list_open)? } else { None };
+        let change = match native {
+            // Both places can hold an entry of ours (an older setup added a second one), so
+            // removing looks in each. `native` is inside the list, which therefore stays put.
+            Some(native) if mode == Mode::Remove => {
+                let first = edit_entry(text, native, name, &new, exe, &args, mode)?;
+                let second = edit_entry(text, list_open, name, &new, exe, &args, mode)?;
+                if second == Some(Change::Removed) { second } else { first.or(second) }
+            }
+            // OpenCode uses the V2 entry over a V1 one of the same name. With neither, the new one
+            // goes in the V2 list, which spells on/off as `disabled` (on when absent).
+            Some(native) if has_member(text, native, name)? || !has_member(text, list_open, name)? => {
+                if let Some(o) = new.as_object_mut() {
+                    o.remove("enabled");
+                }
+                edit_entry(text, native, name, &new, exe, &args, mode)?
+            }
+            _ => edit_entry(text, list_open, name, &new, exe, &args, mode)?,
         };
-        let change = match (verdict, existing) {
-            (Verdict::Add, _) if mode == Mode::Remove => continue,
-            (Verdict::Same | Verdict::Stale, Some(_)) if mode == Mode::Remove => {
-                let at = obj.members.iter().position(|m| m.key == name).unwrap_or(0);
-                remove_member(text, &obj, at);
-                Change::Removed
-            }
-            (Verdict::Add, _) => {
-                insert_member(text, &obj, name, &new);
-                Change::Added
-            }
-            (Verdict::Stale, Some(m)) => {
-                let updated = with_command(parsed.as_ref().unwrap_or(&new), exe);
-                let indent = line_indent(text, m.val.0);
-                text.replace_range(m.val.0..m.val.1, &pretty_at(&updated, &indent));
-                Change::Updated
-            }
-            (Verdict::Same, _) => Change::Unchanged,
-            _ => Change::Custom,
-        };
-        out.push((name, change));
+        out.extend(change.map(|c| (name, c)));
     }
     if !text.ends_with('\n') {
         text.push('\n');
@@ -581,6 +715,7 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
         return Err("`mcp_servers` is not a table".into());
     }
     for (name, args) in servers(live) {
+        let toml_args = || value(full_args(exe, &args).into_iter().collect::<Array>());
         let existing = doc
             .get("mcp_servers")
             .and_then(|t| t.get(name))
@@ -604,11 +739,7 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
             Verdict::Add => {
                 let mut t = Table::new();
                 t["command"] = value(exe);
-                let mut a = Array::new();
-                for x in &args {
-                    a.push(*x);
-                }
-                t["args"] = value(a);
+                t["args"] = toml_args();
                 let servers = doc.entry("mcp_servers").or_insert_with(|| {
                     let mut t = Table::new();
                     t.set_implicit(true);
@@ -622,6 +753,9 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
             Verdict::Stale => {
                 if let Some(entry) = doc.get_mut("mcp_servers").and_then(|t| t.get_mut(name)) {
                     entry["command"] = value(exe);
+                    if let Some(a) = entry.get_mut("args").and_then(Item::as_array_mut) {
+                        set_lead(a, lead(exe), args.len());
+                    }
                 }
                 Change::Updated
             }
@@ -635,6 +769,23 @@ fn edit_toml(text: &mut String, exe: &str, live: bool, mode: Mode) -> Result<Vec
         text.push('\n');
     }
     Ok(out)
+}
+
+/// Put `lead` before the last `own` values of `args`, in place of what is there. Those values keep
+/// the comments and line breaks around them.
+fn set_lead(args: &mut toml_edit::Array, lead: &[&str], own: usize) {
+    while args.len() > own {
+        args.remove(0);
+    }
+    for (i, a) in lead.iter().enumerate() {
+        args.insert(i, *a);
+    }
+    // One line reads `["run", "mcp"]`: a space between two values, none before the first.
+    for (i, v) in args.iter_mut().enumerate() {
+        if v.decor().prefix().and_then(|p| p.as_str()).is_none_or(|p| p.trim_matches(' ').is_empty()) {
+            v.decor_mut().set_prefix(if i == 0 { "" } else { " " });
+        }
+    }
 }
 
 /// The `command` and `args` of a TOML table, as JSON for `judge`.
@@ -805,8 +956,9 @@ pub fn connect(env: &Env, exe: &str, client: &str, file: &Path) -> Result<(), St
 /// The server entry to paste into an assistant [`assistants`] does not know, in the
 /// `mcpServers` form most of them read.
 pub fn snippet(exe: &str) -> String {
-    let exe = serde_json::to_string(exe).unwrap_or_default();
-    format!("{{\n  \"mcpServers\": {{\n    \"solidcraft\": {{\n      \"command\": {exe},\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n")
+    let args = json!(full_args(exe, &["mcp"]));
+    let exe = json!(exe);
+    format!("{{\n  \"mcpServers\": {{\n    \"solidcraft\": {{\n      \"command\": {exe},\n      \"args\": {args}\n    }}\n  }}\n}}\n")
 }
 
 /// What a quiet run did: the clients that got a new entry, and the ones that took one out.
@@ -919,6 +1071,76 @@ mod tests {
         assert_eq!(v["mcp"]["solidcraft"]["enabled"], false);
     }
 
+    /// #46288: OpenCode V2 keeps servers in `mcp.servers`; a registration there is the one it uses.
+    #[test]
+    fn an_opencode_v2_registration_is_not_duplicated() {
+        let v2 = |entry: &str| format!("{{\n  \"mcp\": {{\n    // mine\n    \"servers\": {{{entry}}}\n  }}\n}}\n");
+        let parse = |t: &str| serde_json::from_str::<Value>(&t.replace("// mine", "")).unwrap();
+        // Right, disabled and customised entries: the file stays byte for byte.
+        for (entry, change) in [
+            (format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"]}}"#), Change::Unchanged),
+            (format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"], "disabled": true}}"#), Change::Unchanged),
+            (format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp", "--allow-any-path"]}}"#), Change::Custom),
+        ] {
+            let src = v2(&entry);
+            let (t, c) = edit(&src, Shape::OpenCode);
+            assert_eq!((t, c), (src, vec![("solidcraft", change)]), "{entry}");
+        }
+
+        // An old path is updated where it is.
+        let (t, c) = edit(&v2(r#""solidcraft": {"type": "local", "command": ["/old/solidcraft-cli", "mcp"], "disabled": true}"#), Shape::OpenCode);
+        assert_eq!(c, [("solidcraft", Change::Updated)]);
+        assert_eq!(parse(&t), json!({"mcp": {"servers": {"solidcraft": {"type": "local", "command": [EXE, "mcp"], "disabled": true}}}}));
+
+        // With only other servers there, the new one joins them; removing gives the file back.
+        let src = v2(r#""other": {"type": "local", "command": ["o"]}"#);
+        let (mut t, c) = edit(&src, Shape::OpenCode);
+        assert_eq!(c, [("solidcraft", Change::Added)]);
+        assert_eq!(parse(&t)["mcp"]["servers"]["solidcraft"], json!({"type": "local", "command": [EXE, "mcp"]}));
+        assert!(parse(&t)["mcp"].get("solidcraft").is_none(), "{t}");
+        assert_eq!(edit_json(&mut t, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        assert_eq!(t, src);
+
+        // A V1 entry beside the list, with none in it, is still the registration.
+        let beside = format!(r#"{{"mcp": {{"servers": {{}}, "solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"]}}}}}}"#);
+        let (t, c) = edit(&beside, Shape::OpenCode);
+        assert_eq!((t.trim_end(), c), (beside.as_str(), vec![("solidcraft", Change::Unchanged)]));
+
+        // The second entry an earlier setup added goes with the first when turned off.
+        let entry = format!(r#"{{"type": "local", "command": ["{EXE}", "mcp"]}}"#);
+        let mut both = format!(r#"{{"mcp": {{"solidcraft": {entry}, "servers": {{"solidcraft": {entry}}}}}}}"#);
+        assert_eq!(edit_json(&mut both, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        assert_eq!(parse(&both), json!({"mcp": {"servers": {}}}));
+
+        // A comment in an empty list stays, when the entry is added and when it is taken out.
+        let src = v2("/* keep */");
+        let (mut t, c) = edit(&src, Shape::OpenCode);
+        assert_eq!(c, [("solidcraft", Change::Added)]);
+        assert!(t.contains("/* keep */"), "{t}");
+        assert_eq!(edit_json(&mut t, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        assert!(t.contains("/* keep */") && !t.contains("solidcraft"), "{t}");
+
+        // A comment between the only entry and a comma after it: the comma goes with the entry.
+        for gap in [" /* mine */", " // mine\n    "] {
+            let mut src = v2(&format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"]}}{gap},"#));
+            assert_eq!(edit_json(&mut src, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+            assert!(src.contains(gap.trim()), "{src}");
+            assert_eq!(parse(&src.replace("/* mine */", "")), json!({"mcp": {"servers": {}}}), "{src}");
+        }
+
+        // A V1 server called `servers` with an escaped `type`, or only switched off, is no list.
+        for old in [r#"{"type": "\u006cocal", "command": ["o"]}"#, r#"{"enabled": false}"#] {
+            let (t, _) = edit(&format!(r#"{{"mcp": {{"servers": {old}}}}}"#), Shape::OpenCode);
+            assert_eq!(parse(&t)["mcp"]["servers"], serde_json::from_str::<Value>(old).unwrap(), "{t}");
+            assert_eq!(parse(&t)["mcp"]["solidcraft"]["enabled"], true, "{t}");
+        }
+
+        // A V1 server that happens to be called `servers` is not the V2 list.
+        let (t, _) = edit(r#"{"mcp": {"servers": {"type": "local", "command": ["o"]}}}"#, Shape::OpenCode);
+        assert_eq!(parse(&t)["mcp"]["servers"], json!({"type": "local", "command": ["o"]}));
+        assert_eq!(parse(&t)["mcp"]["solidcraft"], json!({"type": "local", "command": [EXE, "mcp"], "enabled": true}));
+    }
+
     #[test]
     fn a_cli_inside_the_appimage_mount_is_registered_as_the_wrapper() {
         let root = config_dir("appimage-cli");
@@ -939,6 +1161,66 @@ mod tests {
         assert_eq!(lasting_in(&inside, None, Some(&bin)), Some(inside.clone()), "not an AppImage");
         assert!(include_str!("../../../packaging/linux/AppRun").contains(&format!("CLI_MARKER=\"{APPIMAGE_WRAPPER_MARKER}\"")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #6953: `/app/bin/solidcraft-cli` exists only inside the Flatpak's sandbox, so an assistant on
+    /// the computer could not start it. Every file form gets the command docs/mcp.md gives, an
+    /// entry with the sandbox's path is corrected, and turning it off takes the entry out.
+    #[test]
+    fn a_flatpak_is_registered_with_the_command_that_starts_it_from_outside() {
+        const INSIDE: &str = "/app/bin/solidcraft-cli";
+        assert!(in_flatpak(INSIDE, true));
+        assert!(!in_flatpak(INSIDE, false) && !in_flatpak(EXE, true) && !in_flatpak("/apple/solidcraft-cli", true));
+        let run = ["run", "--command=solidcraft-cli", "io.tangencylabs.solidcraft", "mcp"];
+
+        let mut t = format!(r#"{{"mcpServers": {{"solidcraft": {{"command": "{INSIDE}", "args": ["mcp"], "env": {{"A": "1"}}}}}}}}"#);
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"command": "flatpak", "args": run, "env": {"A": "1"}}));
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Unchanged)]);
+        // Another install takes it over, as it does any other install's, and back; one with arguments
+        // of the user's own stays.
+        assert_eq!(edit_json(&mut t, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["mcpServers"]["solidcraft"], json!({"command": EXE, "args": ["mcp"], "env": {"A": "1"}}));
+        assert_eq!(edit_json(&mut t, Shape::McpServers, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        for exe in [EXE, FLATPAK] {
+            let mut t = t.clone();
+            assert_eq!(edit_json(&mut t, Shape::McpServers, exe, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        }
+        let mut mine = t.replace("\"mcp\"", "\"mcp\", \"--headless\"");
+        assert_eq!(edit_json(&mut mine, Shape::McpServers, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Custom)]);
+
+        let mut t = format!(r#"{{"mcp": {{"solidcraft": {{"type": "local", "command": ["{INSIDE}", "mcp"], "enabled": false}}}}}}"#);
+        assert_eq!(edit_json(&mut t, Shape::OpenCode, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        let v: Value = serde_json::from_str(&t).unwrap();
+        let whole = ["flatpak", "run", "--command=solidcraft-cli", "io.tangencylabs.solidcraft", "mcp"];
+        assert_eq!(v["mcp"]["solidcraft"], json!({"type": "local", "command": whole, "enabled": false}));
+
+        let mut fresh = String::new();
+        assert_eq!(edit_toml(&mut fresh, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Added)]);
+        let mut old = format!("[mcp_servers.solidcraft]\ncommand = \"{INSIDE}\"\nargs = [\"mcp\"]\n");
+        assert_eq!(edit_toml(&mut old, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+        for t in [&mut fresh, &mut old] {
+            let doc: toml_edit::DocumentMut = t.parse().unwrap();
+            assert_eq!(toml_to_json(doc["mcp_servers"]["solidcraft"].as_table().unwrap()), json!({"command": "flatpak", "args": run}));
+            assert_eq!(edit_toml(t, FLATPAK, false, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        }
+
+        // Comments and line breaks in the arguments stay, there and back.
+        for args in ["[\"mcp\"] # keep", "[\n  # keep\n  \"mcp\", # this too\n]"] {
+            let src = format!("[mcp_servers.solidcraft]\ncommand = \"{EXE}\"\nargs = {args}\n");
+            let mut t = src.clone();
+            assert_eq!(edit_toml(&mut t, FLATPAK, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+            let doc: toml_edit::DocumentMut = t.parse().unwrap();
+            assert_eq!(toml_to_json(doc["mcp_servers"]["solidcraft"].as_table().unwrap()), json!({"command": "flatpak", "args": run}));
+            assert_eq!(t.matches('#').count(), src.matches('#').count(), "{t}");
+            assert_eq!(edit_toml(&mut t, EXE, false, Mode::Add).unwrap(), [("solidcraft", Change::Updated)]);
+            assert_eq!(t, src);
+        }
+
+        let v: Value = serde_json::from_str(&snippet(FLATPAK)).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": "flatpak", "args": run}}}));
     }
 
     #[test]
@@ -1090,7 +1372,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
         std::fs::create_dir_all(h.join(".cursor")).unwrap();
         std::fs::create_dir_all(h.join(".gemini")).unwrap();
-        let env = Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None };
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
         let q = quiet(&env, EXE, false);
         assert_eq!(q.added, ["cursor", "gemini"]);
         let t = std::fs::read_to_string(h.join(".cursor/mcp.json")).unwrap();
@@ -1111,7 +1394,8 @@ mod tests {
         let h = std::env::temp_dir().join(format!("solidcraft-later-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&h);
         std::fs::create_dir_all(h.join(".cursor")).unwrap();
-        let env = Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None };
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
         // The start-up registration sets up what is there.
         assert_eq!(quiet(&env, EXE, false).added, ["cursor"]);
         // Muse Code is installed afterwards: the next look finds it, not yet set up.
@@ -1147,6 +1431,80 @@ mod tests {
         assert_eq!(c, [("solidcraft", Change::Added)]);
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!((v["schema_version"].clone(), v["model"].clone()), (json!(1), json!("x")));
+    }
+
+    #[test]
+    fn atomcode_is_found_in_its_home_folder() {
+        let h = config_dir("atomcode");
+        std::fs::create_dir_all(h.join(".atomcode")).unwrap();
+        std::fs::create_dir_all(h.join("moved")).unwrap();
+        let mut env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        for file in [".atomcode/mcp.json", "moved/mcp.json"] {
+            assert_eq!(quiet(&env, EXE, false).added, ["atomcode"], "{file}");
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(h.join(file)).unwrap()).unwrap();
+            assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+            // ATOMCODE_HOME takes the place of ~/.atomcode.
+            env.atomcode_home = Some(h.join("moved"));
+        }
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn an_atomcode_file_never_gets_a_second_server_list() {
+        for list in ["servers", "mcpServers"] {
+            let src = format!("{{\n  // mine\n  \"{list}\": {{\n    \"other\": {{\"command\": \"o\"}}\n  }}\n}}\n");
+            let (mut t, c) = edit(&src, Shape::AtomCode);
+            assert_eq!(c, [("solidcraft", Change::Added)], "{list}");
+            let v: Value = serde_json::from_str(&t.replace("// mine", "")).unwrap();
+            assert_eq!(v, json!({list: {"other": {"command": "o"}, "solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+            // Removing gives back the file as it was.
+            assert_eq!(edit_json(&mut t, Shape::AtomCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+            assert_eq!(t, src);
+        }
+    }
+
+    #[test]
+    fn antigravity_is_found_in_its_config_folder() {
+        let h = config_dir("antigravity");
+        std::fs::create_dir_all(h.join(".gemini")).unwrap();
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        // Gemini CLI's folder alone does not detect Antigravity.
+        assert!(detect(&env, Some("antigravity")).is_empty());
+
+        // Legacy `~/.gemini/antigravity` alone is detected, written, and removed cleanly.
+        let legacy = h.join(".gemini/antigravity");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let legacy_file = legacy.join("mcp_config.json");
+        assert_eq!(quiet(&env, EXE, false).added, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+        assert_eq!(quiet(&env, EXE, true).removed, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {}}));
+
+        // When both `~/.gemini/config` and `~/.gemini/antigravity` exist, only `~/.gemini/config` is targeted.
+        let current = h.join(".gemini/config");
+        std::fs::create_dir_all(&current).unwrap();
+        let current_file = current.join("mcp_config.json");
+        let existing = json!({"mcpServers": {"other": {"command": "o"}}});
+        std::fs::write(&current_file, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+
+        let targets = detect(&env, Some("antigravity"));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].file, current_file);
+
+        assert_eq!(quiet(&env, EXE, false).added, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&current_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"other": {"command": "o"}, "solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+        // A second run changes nothing and names nobody.
+        assert_eq!(quiet(&env, EXE, false), Quiet::default());
+        // Removal removes `solidcraft` while keeping `"other"`.
+        assert_eq!(quiet(&env, EXE, true).removed, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&current_file).unwrap()).unwrap();
+        assert_eq!(v, existing);
+        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]

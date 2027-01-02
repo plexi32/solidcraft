@@ -332,6 +332,28 @@ fn colored_components_override_appearances_and_restore_them() {
 
 /// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
 /// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
+/// #45042: the picture gets the opacity of a face with a look of its own, so a box whose six faces
+/// are see-through is drawn as one whose body is, and a single such face alone.
+#[test]
+fn faces_with_a_see_through_look_are_see_through_in_the_picture() {
+    let mut s = Session::default();
+    let faces = [[10, 10, 20], [10, 0, 10], [20, 10, 10], [0, 10, 10], [10, 20, 10], [10, 10, 0]];
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Faces"})).unwrap();
+    let glass = |s: &Session| {
+        let scene = scene(s, &Camera::default()).unwrap();
+        let [mesh] = &scene.meshes[..] else { panic!("one body") };
+        assert!(!mesh.glass(), "the body itself is solid");
+        let mut alphas: Vec<_> = mesh.face_alphas().into_values().collect();
+        alphas.sort_by(|a, b| a.1.total_cmp(&b.1));
+        alphas
+    };
+    assert!(glass(&s).is_empty(), "a body without such faces is drawn as before");
+    s.execute("appearance.assign", &json!({"body": "Faces", "faces": [faces[0]], "color": "#2060c0", "opacity": 0.25})).unwrap();
+    assert_eq!(glass(&s), [(true, 0.25)], "one face see-through, the others as the body");
+    s.execute("appearance.assign", &json!({"body": "Faces", "faces": faces, "color": "#2060c0", "opacity": 0.25})).unwrap();
+    assert_eq!(glass(&s), [(true, 0.25); 6]);
+}
+
 #[test]
 fn surface_types_colours_faces_by_kind_over_appearances_and_restores_them() {
     let mut s = Session::default();
@@ -541,4 +563,104 @@ fn a_new_text_colour_is_drawn_without_building_the_model_again() {
     s.execute("sketch.finish", &json!({})).unwrap();
     assert_eq!(s.model.last_recomputed, 0, "a colour built the extrude again");
     assert!(drawn(&s, blue) && !drawn(&s, red), "the finished sketch shows the new colour");
+}
+
+#[test]
+fn identification_colors_follow_a_pocket_through_a_second_cut_but_never_reach_the_finish() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":30,"height":10,"body_name":"Stock"})).unwrap();
+    s.execute("material.assign", &json!({"bodies":["Stock"],"material":"Steel"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Stock"],"color":"#124578"})).unwrap();
+    s.execute("solid.hole", &json!({"position":[15,15,10],"diameter":16,"depth":3})).unwrap();
+    let pocket = s.doc.features.last().unwrap().id;
+    let grey = Rgb(128, 128, 128);
+    let red = Rgb(255, 0, 0);
+    s.execute("appearance.identification_color", &json!({"feature":pocket,"color":"#ff0000"})).unwrap();
+    s.execute("appearance.identification_color", &json!({"body":"Stock","color":[128,128,128]})).unwrap();
+    let check = |s: &Session| {
+        let view = scene(s, &Camera::default()).unwrap();
+        let body = &view.meshes[0];
+        assert_eq!(body.color, grey);
+        assert_eq!(body.face_colors.len(), 2, "pocket floor and cylindrical wall");
+        assert!(body.face_colors.iter().all(|(_, c, _)| *c == red));
+        let product = crate::product_scene::extract(s).unwrap();
+        assert_eq!(product.meshes[0].color, [18, 69, 120]);
+        assert!(product.meshes[0].faces.is_empty());
+        let exported = s.doc.painted(&s.world_state().unwrap());
+        let solid = &exported.bodies[0].body;
+        assert_eq!(solid.color(), Some([18. / 255., 69. / 255., 120. / 255.]));
+        assert!(solid.paint().is_none_or(|paint| paint.faces.is_empty()));
+    };
+    s.selection.clear();
+    check(&s);
+    s.execute("timeline.edit", &json!({"feature":pocket,"set":{"diameter":"14 mm"}})).unwrap();
+    s.selection.clear();
+    check(&s);
+    s.execute("solid.hole", &json!({"position":[15,15,7],"diameter":6,"depth":7})).unwrap();
+    s.execute("body.rename", &json!({"body":"Stock","name":"Flange"})).unwrap();
+    s.selection.clear();
+    check(&s);
+    assert_eq!(s.doc.body_material("Flange"), "Steel");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(s.colored_components.is_none());
+    let finish = scene(&s, &Camera::default()).unwrap();
+    assert_eq!(finish.meshes[0].color, Rgb(18, 69, 120));
+    assert!(finish.meshes[0].face_colors.is_empty());
+    s.execute("inspect.colored_components", &json!({"enabled":true})).unwrap();
+    check(&s);
+    for target in [json!({"component":0}), json!({"body":"Flange"})] {
+        let mut override_color = target.clone();
+        override_color["color"] = json!("#334455");
+        override_color["uniform"] = json!(true);
+        s.execute("appearance.identification_color", &override_color).unwrap();
+        let uniform = scene(&s, &Camera::default()).unwrap();
+        assert_eq!(uniform.meshes[0].color, Rgb(51, 68, 85));
+        assert!(uniform.meshes[0].face_colors.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        check(&s);
+    }
+    s.execute("appearance.identification_color", &json!({"feature":pocket})).unwrap();
+    assert!(scene(&s, &Camera::default()).unwrap().meshes[0].face_colors.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s);
+    // Trim off the end of the forging. Both halves keep the stock colour.
+    s.execute("solid.split_body", &json!({"body":"Flange","plane":{"origin":[30,0,0],"normal":[1,0,0]}})).unwrap();
+    s.selection.clear();
+    let split = scene(&s, &Camera::default()).unwrap();
+    assert_eq!(split.meshes.len(), 2);
+    assert!(split.meshes.iter().all(|body| body.color == grey));
+    let faces: Vec<_> = split.meshes.iter().flat_map(|b| b.face_colors.iter().map(|(_, c, _)| *c)).collect();
+    assert_eq!(faces, [red, red]);
+}
+
+#[test]
+fn identification_colors_keep_local_assignments_under_a_uniform_assembly() {
+    let mut s = Session::default();
+    let parent = s.execute("component.create", &json!({"name":"Assembly"})).unwrap()["component"].as_u64().unwrap();
+    let child = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    s.execute("solid.box", &json!({"length":30,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    s.selection.clear();
+    let color = |s: &Session| scene(s, &Camera::default()).unwrap().meshes[0].color;
+    s.execute("appearance.identification_color", &json!({"component":parent,"color":"#112233"})).unwrap();
+    assert_eq!(color(&s), Rgb(17, 34, 51));
+    s.execute("component.set_color", &json!({"component":child,"color":"#aabbcc"})).unwrap();
+    s.execute("appearance.identification_color", &json!({"component":parent,"color":"#010203"})).unwrap();
+    assert_eq!(color(&s), Rgb(170, 187, 204));
+    s.execute("appearance.identification_color", &json!({"component":parent,"color":"#010203","uniform":true})).unwrap();
+    assert_eq!(color(&s), Rgb(1, 2, 3));
+    s.execute("appearance.identification_color", &json!({"component":parent})).unwrap();
+    assert_eq!(color(&s), Rgb(170, 187, 204));
+    let before = s.doc.to_json();
+    for invalid in [
+        json!({}),
+        json!({"body":"Missing"}),
+        json!({"feature":99999}),
+        json!({"component":99999}),
+        json!({"body":"Plate","component":child}),
+        json!({"body":"Plate","color":[256,0,0]}),
+        json!({"body":"Plate","uniform":true}),
+    ] {
+        assert!(s.execute("appearance.identification_color", &invalid).is_err(), "{invalid}");
+        assert_eq!(s.doc.to_json(), before);
+    }
 }

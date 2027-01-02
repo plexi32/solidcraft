@@ -1,4 +1,6 @@
 //! The Align dialog's command: what each From and To pick stands for, and the bodies it moves.
+pub(crate) mod cumulative;
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};
@@ -6,6 +8,8 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, Vec3, construct_ref, plane_value, sels};
 use crate::selection::{SelectionExt as _, point_value as pt};
+
+pub(crate) mod frames;
 
 /// The Align dialog's command and its parameters: `solid.align` for bodies, `occurrence.align`
 /// for components.
@@ -72,11 +76,19 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
                 p["body_features"] = json!(features);
             }
         }
-        if *axes != [true; 3] {
+        if *axes != [true; 3] && !frames::enabled(d) {
             p["axes"] = json!(axes);
         }
         p
     };
+    if frames::enabled(d) {
+        if let Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) = sels(d, 2).first()
+            && moved.contains(body)
+        {
+            return Err("the To pick is on a body that moves: pick the target on another body".into());
+        }
+        return frames::command(app, d, p, *components, angle);
+    }
     // Round to round (Gabe, round 3): with both picks ends (a rim, or an end face for its rim) the
     // picked ends meet; with a side face on either, coaxial only: the part keeps its place along
     // the axis. Each pick stands for one of its rims either way. Only Auto (and the round snaps)
@@ -210,6 +222,9 @@ pub(crate) fn objects_tip(components: bool) -> &'static str {
 /// Why Flip has no effect, as a message id: it needs one side that faces a way. `None` while
 /// either side is unpicked or the command cannot be built yet (it says why).
 pub(crate) fn flip_blocked(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
+    if frames::enabled(d) {
+        return (!frames::axes(d)[3..].contains(&true)).then_some("align.axes_tip");
+    }
     let (_, p) = command(app, d).ok()?;
     (!faces_a_way(&p, "from") && !faces_a_way(&p, "to")).then_some("dialog.align_flip_needs")
 }
@@ -296,7 +311,7 @@ fn is_round(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Whether edge `index` of `body` is a circle by its exact curve, whatever the display mesh draws.
-fn is_circle(s: &Session, body: &str, index: usize) -> bool {
+pub(crate) fn is_circle(s: &Session, body: &str, index: usize) -> bool {
     use solidcraft_engine::kernel;
     let st = crate::open_meshing::session_world(s);
     st.body(body).is_some_and(|b| matches!(kernel::guard("align edge circle", || Ok(kernel::edge_circle(&b.body, index))), Ok(Some(_))))
@@ -424,6 +439,44 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
         return None;
     }
     Some(mat_mul(&mat_mul(&frame, &local), &mat_inverse(&frame)?))
+}
+
+/// Where a preview of Align (`cmds`, run on `s` into `p`) puts each of the bodies `replaced` that it
+/// stands in for: the body's name in the view and its move in the world, read from the placements
+/// before and after. Components have no [`world_motion`], and neither do the copies of a part that
+/// each go their own way.
+pub(crate) fn shown_moves(s: &Session, p: &solidcraft_engine::Preview, cmds: &[(String, Value)], replaced: &[String]) -> Vec<(String, Mat)> {
+    use solidcraft_engine::doc::{IDENTITY, align_motion, mat_inverse, mat_mul};
+    let (Some((command, _)), Some(reply)) = (cmds.first().filter(|_| cmds.len() == 1), p.replies.first()) else { return Vec::new() };
+    // The feature's own move, in its bodies' frame. Components only get another placement.
+    let local = match command.as_str() {
+        "occurrence.align" => IDENTITY,
+        "solid.align" => {
+            let feature = reply.get("feature").and_then(Value::as_u64).and_then(|id| p.doc.feature(id));
+            let (vals, _) = p.doc.param_values();
+            match feature.and_then(|f| align_motion(&p.doc, &vals, &f.kind, f.component, &p.model.state_before(f.id)).ok()) {
+                Some(m) => m,
+                None => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    let changed: std::collections::HashSet<&str> =
+        reply.get("changed_bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let shown: std::collections::HashSet<&str> = replaced.iter().map(String::as_str).collect();
+    let after = p.shown_doc.body_frames_with_source(&p.model.state());
+    let after: std::collections::HashMap<(&str, &[u64]), &Mat> =
+        after.iter().map(|(_, own, _, path, frame)| ((own.as_str(), path.as_slice()), frame)).collect();
+    let before = s.placed_document().body_frames_with_source(&s.model.state());
+    before
+        .iter()
+        .filter(|(world, ..)| shown.contains(world.as_str()))
+        .filter_map(|(world, own, _, path, frame)| {
+            let now = after.get(&(own.as_str(), path.as_slice()))?;
+            let lands = if changed.contains(own.as_str()) || changed.contains(world.as_str()) { mat_mul(now, &local) } else { **now };
+            Some((world.clone(), mat_mul(&lands, &mat_inverse(frame)?)))
+        })
+        .collect()
 }
 
 /// The part of the way from move `from` to move `to` (both in the world) that Align's eased move

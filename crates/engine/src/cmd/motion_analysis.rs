@@ -37,13 +37,15 @@ pub const INTERFERENCE_DOC: &str = "study: id|name; occurrences?: [ids or names]
      default every occurrence), with against?: [ids or names] (check only against these) or \"*\" (against the rest of the design), \
      or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (skip pairs by occurrence id or name, \
      including descendants, or placed body name; occurrences take precedence); samples? \
-     (2…1000, default the study's steps + 1); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
+     (2…1000, default the study's steps + 1, at most 1000); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
      time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session or saved in the design with assembly.intended_contact.add: not checked, never a collision); collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
      volume_mm3 (the most volume they share at a sample, worked out exactly from the bodies), deepest_step (the first sample \
      sharing that volume), not_measured (null, or why the volume was not worked out at every sample they overlap, such as \
      a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (the greatest certified \
      lower bound on penetration at the checked samples; 0 where a face has no depth bound and the shared volume alone found \
-     the overlap)}], clear (every sample checked and none collide; never while truncated), \
+     the overlap)}], clear (every sample checked and none collide; never while truncated; it says nothing of the steps between samples), \
+     note? (when the samples are fewer than the study's steps + 1: how many poses the study is played at, so not every step is \
+     checked), \
      pairs (checked), samples (taken), truncated (the work budget, or budget_s, ran out; checked_to: the last step checked), budget_s \
      (when given), stopped_at, \
      stopped_by_loop. The study plays as motion.play plays it but contact sets do not stop it, on a copy (the design is not \
@@ -383,8 +385,33 @@ fn ranges(m: &MotionStudy, samples: &[usize], n: usize) -> Vec<[f64; 2]> {
 
 /// The pairs of parts a check looks at, as `motion.interference` and `joint.sweep` take them:
 /// `occurrences` against each other (or each only `against` others), the design's contact sets
-/// with `contact_sets`, else every occurrence and any root bodies.
+/// with `contact_sets`, else every occurrence and any root bodies. Refused where too many of their
+/// bodies are near each other as the check starts.
 pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<ContactGeometry> {
+    let geometry = listed_pairs(s, p, cmd)?;
+    // Counted once `against` and `exclude_pairs` have left out theirs.
+    geometry.within_limit(s).map_err(|e| advised(p, cmd, e))?;
+    Ok(geometry)
+}
+
+/// A refusal of the pairs `p` lists, with what to change in the call.
+fn advised(p: &Value, cmd: &str, e: EngineError) -> EngineError {
+    let advice = match (p.get("occurrences").is_some(), p.get("against").is_some_and(|v| !v.is_null())) {
+        (false, _) => "check fewer parts: list the `occurrences`",
+        (true, true) => "list fewer or smaller parts in `occurrences` or `against`",
+        (true, false) => "list fewer or smaller parts in `occurrences`",
+    };
+    match e {
+        // Already says what to change on the body it names.
+        EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
+        EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} ({advice})")),
+        e => e,
+    }
+}
+
+/// [`checked_pairs`] however many are near each other: a check under way, whose work limits hold
+/// what comes near later, reads its pairs again with this.
+fn listed_pairs(s: &Session, p: &Value, cmd: &str) -> Result<ContactGeometry> {
     let everything = || {
         let mut ids: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
         ids.push(0);
@@ -426,17 +453,7 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         }
         (None, false) => everything(),
     };
-    let advice = match (p.get("occurrences").is_some(), against.is_some()) {
-        (false, _) => "check fewer parts: list the `occurrences`",
-        (true, true) => "list fewer or smaller parts in `occurrences` or `against`",
-        (true, false) => "list fewer or smaller parts in `occurrences`",
-    };
-    let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
-        // Already says what to change on the body it names.
-        EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
-        EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} ({advice})")),
-        e => e,
-    })?;
+    let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| advised(p, cmd, e))?;
     if let Some((a, b)) = &crossing {
         let in_set = |m: &MemberKey, set: &BTreeSet<u64>| match m {
             MemberKey::Occurrence(id) => set.contains(id),
@@ -590,7 +607,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             return Ok(false);
         }
         if rebuilt || (k == 0 && m.has_model_keys()) || follows {
-            geometry = checked_pairs(t, p, cmd)?;
+            geometry = listed_pairs(t, p, cmd)?;
             // A pair a rebuild brings in (a body a study's configuration turns on) is listed
             // too, once.
             for pair in set_aside_intended(t, &mut geometry) {
@@ -697,10 +714,18 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         .into_values()
         .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
         .collect();
+    // Fewer samples than steps (the limit, or `samples`) leaves steps between them unchecked.
+    let note = (n <= m.steps as usize).then(|| {
+        format!(
+            "the study has {} steps and was to be checked at only {n} poses spread evenly along it, not at every step: an overlap that begins and ends between two of them is missed",
+            m.steps
+        )
+    });
     let reply = MotionInterference {
         study: m.name.clone(),
         steps: m.steps,
         clear,
+        note,
         collisions,
         unbuilt,
         intended,

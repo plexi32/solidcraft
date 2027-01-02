@@ -1,10 +1,12 @@
 //! A FreeCAD file's design history (sketches, features, parameters, placements) read from
 //! cadmpeg's decoded model in its wire form, for `crates/io` to rebuild as SolidCraft features.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cad_values::Vec3;
 use cadmpeg_core::decode::{DecodeDepth, WorkBudget};
+use cadmpeg_ir::NativeRecord;
+use cadmpeg_ir::design::refs::{Evaluated, Member, Position};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
 use cadmpeg_ir::index::ModelIndex;
@@ -33,6 +35,7 @@ pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, S
         });
     }
     if ids.is_empty() {
+        arenas.stored = crate::StoredShapes(Some(std::sync::Arc::new(Decoded(ir))));
         return Ok(arenas);
     }
     place_edges(&ir, &work, &mut ids, &mut arenas.edge_points);
@@ -54,7 +57,61 @@ pub(crate) fn read(name: &str, bytes: &[u8], max_bytes: u64) -> Result<Arenas, S
         stored.geometry = records.clone();
         place_edges(&stored, &work, &mut ids, &mut arenas.edge_points);
     }
+    arenas.stored = crate::StoredShapes(Some(std::sync::Arc::new(Decoded(ir))));
     Ok(arenas)
+}
+
+/// A decoded FreeCAD file, kept for the shapes it stores for the states of its design
+/// ([`crate::StoredShapes`]).
+pub(crate) struct Decoded(CadIr);
+
+/// Whether `at` is the position after feature `id`.
+fn after(at: &Position, id: &str) -> bool {
+    matches!(at, Position::After(Member::Feature(feature)) if feature.as_str() == id)
+}
+
+impl Decoded {
+    /// The shape the file keeps for the state after feature `id`, read into B-rep records as the
+    /// file's bodies are: a state the design stores (FreeCAD keeps the shape after each member of
+    /// a PartDesign body that builds its solid), else a current state of the model at that
+    /// position (the shape after a body's Tip is the body's own; an object outside a body has
+    /// its own). `None` when the file keeps no state there; an error, the reason, when a body of
+    /// the state was not read: the bodies that were read are not the shape.
+    pub(crate) fn state_after(&self, id: &str) -> Option<Result<solidcraft_kernel::ImportRecords, String>> {
+        let ir = &self.0;
+        let limits = cadmpeg_core::decode::ResourceLimits::default();
+        let stored = ir
+            .design
+            .evaluations
+            .iter()
+            .filter(|e| matches!(&e.of, Evaluated::State(at) if after(at, id)))
+            .find_map(|e| ir.resolved_evaluation_state(&e.id, &limits).ok());
+        let state = match stored {
+            Some(state) => state,
+            None => {
+                let (scope, current) = ir.design.scopes.iter().find_map(|s| s.current.iter().find(|c| after(&c.at, id)).map(|c| (s, c)))?;
+                ir.resolved_current_state(&scope.definition, &current.at).ok()?
+            }
+        };
+        // The state's bodies alone, with none of the file's product structure or meshes.
+        let mut shape = CadIr::empty();
+        shape.tolerances = ir.tolerances;
+        shape.geometry = state.records().clone();
+        let product = id.rsplit_once('#').map_or(id, |(_, n)| n);
+        let (records, _, refused) = crate::records::traced_records_with(&shape, product, "FreeCAD", false, false, None);
+        Some(match refused.into_iter().next() {
+            Some(lost) => Err(lost.reason),
+            None => Ok(records),
+        })
+    }
+
+    /// Whether the model's current state after feature `id` holds bodies and the file hides every
+    /// one: the shape of an object the user hid in FreeCAD.
+    pub(crate) fn hidden_after(&self, id: &str) -> bool {
+        let ir = &self.0;
+        let Some(current) = ir.design.scopes.iter().find_map(|s| s.current.iter().find(|c| after(&c.at, id))) else { return false };
+        !current.bodies.is_empty() && current.bodies.iter().all(|body| ir.geometry.bodies.iter().any(|b| b.id == *body && b.visible == Some(false)))
+    }
 }
 
 /// Puts a point on each edge of `ids` that `ir`'s geometry holds into `points`, and takes it
@@ -166,10 +223,11 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         .and_then(|n| n.arenas().get("objects"))
         .into_iter()
         .flatten()
-        .filter_map(|r| Some((r.field("id")?.as_str()?.to_string(), r.field("type_name")?.as_str()?.to_string())))
+        .filter_map(|r| Some((r.id().to_string(), r.field("type_name")?.as_str()?.to_string())))
         .collect();
     let types =
         features.iter().filter_map(|f| Some((f.get("id")?.as_str()?.to_string(), objects.get(f.get("native_ref")?.as_str()?)?.clone()))).collect();
+    let hidden_sketches = hidden_sketches(ir, &features);
     Ok(Arenas {
         features,
         bodies,
@@ -182,7 +240,107 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         pattern_axes: HashMap::new(),
         edge_points: HashMap::new(),
         faces: ir.geometry.faces.len(),
+        drawings_note: None,
+        hidden_sketches,
+        stored: crate::StoredShapes::default(),
     })
+}
+
+/// Whether `property`, of an object or of its view, says that the object is hidden.
+fn says_hidden(property: &NativeRecord) -> bool {
+    let is = |field: &str, text: &str| property.field(field).is_some_and(|v| v == text);
+    is("name", "Visibility")
+        && is("type_name", "App::PropertyBool")
+        && property.field("values").is_some_and(|values| {
+            let value = values.pointer("/0/attributes/value").and_then(Value::as_str);
+            values.pointer("/0/tag").is_some_and(|tag| tag == "Bool") && value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        })
+}
+
+/// Whether an object of FreeCAD type `kind` is built from the sketches its `property` names, as a
+/// pad is from its profile. A sketch that another object is attached to, measured from, offset from
+/// or copied by is not used up by it, nor is one that some other type of object names.
+fn builds_from(kind: &str, property: &str) -> bool {
+    match kind {
+        "PartDesign::Pad"
+        | "PartDesign::Pocket"
+        | "PartDesign::Revolution"
+        | "PartDesign::Groove"
+        | "PartDesign::Hole"
+        | "PartDesign::AdditiveHelix"
+        | "PartDesign::SubtractiveHelix" => property == "Profile",
+        "PartDesign::AdditiveLoft" | "PartDesign::SubtractiveLoft" => matches!(property, "Profile" | "Sections"),
+        "PartDesign::AdditivePipe" | "PartDesign::SubtractivePipe" => {
+            matches!(property, "Profile" | "Sections" | "Spine" | "Path" | "AuxiliarySpine")
+        }
+        "Part::Extrusion" => property == "Base",
+        "Part::Revolution" => property == "Source",
+        "Part::Loft" => property == "Sections",
+        "Part::Sweep" => matches!(property, "Sections" | "Spine" | "Path"),
+        "Part::Cut" | "Part::Fuse" | "Part::Common" => matches!(property, "Base" | "Tool"),
+        "Part::MultiFuse" | "Part::MultiCommon" => property == "Shapes",
+        "Part::Compound" | "Part::Compound2" => property == "Links",
+        _ => false,
+    }
+}
+
+/// Whether hiding an object of FreeCAD type `kind` hides what its `property` lists. Hiding a plain
+/// folder does not.
+fn hides_what_it_holds(kind: &str, property: &str) -> bool {
+    match kind {
+        "PartDesign::Body" => matches!(property, "Group" | "Model"),
+        "App::Part" | "Assembly::AssemblyObject" | "Assembly::AssemblyLink" => property == "Group",
+        _ => false,
+    }
+}
+
+/// The sketches among `features` that FreeCAD does not show ([`Arenas::hidden_sketches`]).
+fn hidden_sketches(ir: &CadIr, features: &[Value]) -> HashSet<String> {
+    let Some(native) = ir.native.namespace("fcstd").map(|n| n.arenas()) else { return HashSet::new() };
+    let records = |arena: &str| native.get(arena).into_iter().flatten();
+    let text = |r: &NativeRecord, field: &str| r.field(field).and_then(|v| v.as_str().map(str::to_string));
+    // The object each view shows; none in a file saved without a window.
+    let views: HashMap<String, String> = records("gui_view_providers").filter_map(|r| Some((r.id().to_string(), text(r, "object")?))).collect();
+    let window = !views.is_empty();
+    let stated = records(if window { "gui_properties" } else { "properties" }).filter(|p| says_hidden(p)).filter_map(|p| text(p, "owner"));
+    let mut hidden: HashSet<String> = if window { stated.filter_map(|view| views.get(&view).cloned()).collect() } else { stated.collect() };
+    if hidden.is_empty() {
+        return HashSet::new();
+    }
+    let kinds: HashMap<String, String> = records("objects").filter_map(|r| Some((r.id().to_string(), text(r, "type_name")?))).collect();
+    // What each object holds (with a window) or is built from (without one).
+    let mut named: HashMap<String, Vec<String>> = HashMap::new();
+    for property in records("properties") {
+        let (Some(name), Some(owner)) = (text(property, "name"), text(property, "owner")) else { continue };
+        let kind = kinds.get(&owner).map_or("", String::as_str);
+        let follows = if window { hides_what_it_holds(kind, &name) } else { builds_from(kind, &name) };
+        if !follows {
+            continue;
+        }
+        let links = property.field("links").and_then(|l| l.as_array().cloned()).unwrap_or_default();
+        // Not an object of another file.
+        let here = links.iter().filter(|l| l.get("document").is_none_or(Value::is_null));
+        named.entry(owner).or_default().extend(here.filter_map(|l| l.get("object")?.as_str().map(str::to_string)));
+    }
+    if window {
+        // What a hidden object holds is out of sight too, and what that holds; each is followed once.
+        let mut next: Vec<String> = hidden.iter().cloned().collect();
+        while let Some(object) = next.pop() {
+            for held in named.remove(&object).into_iter().flatten() {
+                if hidden.insert(held.clone()) {
+                    next.push(held);
+                }
+            }
+        }
+    } else {
+        let used: HashSet<&String> = named.values().flatten().collect();
+        hidden.retain(|object| used.contains(object));
+    }
+    let sketches = features.iter().filter(|f| f.pointer("/definition/operation/kind").is_some_and(|kind| kind == "sketch"));
+    sketches
+        .filter(|f| f.get("native_ref").and_then(Value::as_str).is_some_and(|object| hidden.contains(object)))
+        .filter_map(|f| f.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect()
 }
 
 /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.
@@ -195,6 +353,7 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
     }
     let (ir, _, _) = decoded.into_parts();
     let mut arenas = arenas_of(&ir)?;
+    arenas.drawings_note = crate::decode::drawings_note(name, &ir);
     // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
     for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {
         let object = r.field("object").and_then(|o| o.as_str().and_then(|o| o.rsplit_once('#')).map(|(_, n)| n.to_string()));
@@ -240,4 +399,38 @@ fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -
     let t = 0.5 * (a + b);
     let p = finite_or_refusal(EvaluationAdmission::Standard.within_work_slice(work, |adm| model_curve_point_by_id(adm, index, curve, t))).ok()??;
     Some(Vec3::new(p.x, p.y, p.z))
+}
+
+#[cfg(test)]
+mod tests {
+    use cadmpeg_ir::ids::{BodyId, RegionId, ShellId};
+    use cadmpeg_ir::topology::Region;
+
+    use super::*;
+
+    const BASED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+
+    /// A stored state with a body whose B-rep is not read is an error with the reason: the body
+    /// that was read is not given as the whole shape, which a base feature would then be built
+    /// from.
+    #[test]
+    fn a_stored_state_with_a_body_not_read_is_an_error() {
+        let (mut ir, _) = read_design("based.FCStd", BASED_FCSTD, u64::MAX).unwrap();
+        let id = "fcstd:design:feature#BaseFeature001";
+        let whole = Decoded(ir.clone()).state_after(id).unwrap().unwrap();
+        assert_eq!(whole.bodies.len(), 1);
+        // A second body in that state, on a region the model does not have: not read.
+        let mut lost = ir.geometry.bodies[0].clone();
+        lost.id = BodyId::try_from("test:lost:body#0".to_string()).unwrap();
+        ir.geometry.regions.push(Region::new(
+            RegionId::try_from("test:lost:region#0".to_string()).unwrap(),
+            lost.id.clone(),
+            vec![ShellId::try_from("test:lost:shell#0".to_string()).unwrap()],
+        ));
+        let state = ir.design.scopes.iter_mut().flat_map(|s| &mut s.current).find(|c| after(&c.at, id)).unwrap();
+        state.bodies.push(lost.id.clone());
+        ir.geometry.bodies.push(lost);
+        let partial = Decoded(ir).state_after(id).unwrap();
+        assert!(partial.as_ref().is_err_and(|why| !why.is_empty()), "{:?}", partial.map(|r| r.bodies.len()));
+    }
 }

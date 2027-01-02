@@ -22,6 +22,7 @@ later.
 |---|---|---|---|---|---|---|
 | solidcore | `crates/kernel` (`Solidcore`) | SolidCraft | always on | all (`OpKind::ALL`) | the reference | the reference |
 | Open CASCADE (OCCT) 8.0.1, experiment | `crates/kernel` (`backend/occt.rs`), over `vendor/occt-capi` | SolidCraft (experiment) | `backend-occt` | box, cylinder, sphere, torus, extrude (not tapered) and revolve of sketch profiles, boolean, fillet (constant radii, mitred turns, the Fillet feature's too), equal chamfer, shell, thicken, offset faces, draft, loft (two sections, or a section to a point; no rails), split of a body by a plane (one piece each side), trim of a sheet by a plane | fails: 179 of 185 corpus designs (solidcore 182) | fails: 2 of 30 cases looser (at most 2.2e-13), 0 wrong |
+| scx, in progress ([#42580](https://github.com/tangency-labs/solidcraft/issues/42580)) | `crates/kernel-scx` (`ScxKernel`, a `HeldKernel`) | scx's contributors | `kernel-scx` | box, cylinder, sphere, torus, held as scx's own bodies and read by solidcore through the neutral model; no operation on them yet | not run | not run |
 
 The Open CASCADE row is an experiment that checks the interface fits a second kernel; no build we
 ship routes anything to it. OCCT is LGPL-2.1 with the Open CASCADE exception: it lives in
@@ -51,10 +52,11 @@ extrude and revolve at 058b6c9807):
 | fillet | 3 | 3 | 3 / 0 / 0 | 0 / 0 |
 | **all** | **30** | **30** | **24 / 0 / 6** | **2 / 0** |
 
-- Unsupported means solidcore ran it. Five are refusals of bad input (a flat box, a zero radius,
-  a torus whose minor radius is above its major, an extrude of zero distance, a revolve of zero
-  turn), which the adapter hands to solidcore so the words match. The sixth is a union of apart
-  cubes, which the STEP crossing returns as two parts.
+- Unsupported means solidcore ran it. Four are refusals of bad input (a flat box, a zero radius,
+  an extrude of zero distance, a revolve of zero turn), which the adapter hands to solidcore so
+  the words match. The fifth is a torus whose minor radius is above its major, which has no hole
+  and which the adapter leaves to solidcore. The sixth is a union of apart cubes, which the STEP
+  crossing returns as two parts.
 - Extrudes and revolves: a rectangle, a plate with a round hole, a disc on a tilted plane with
   whole sides, a tube turned a full turn, a cylinder turned a quarter. Volumes and areas match
   the closed forms to 4e-16 on both kernels. Their parity tests (`backend/occt.rs`) also build a

@@ -44,7 +44,7 @@ fn percent(chars: &mut impl Iterator<Item = char>, mtext: bool) -> Result<char> 
         Some('%') if !mtext => Ok('%'),
         Some('d') => Ok('°'),
         Some('p') => Ok('±'),
-        Some('c') => Ok('\u{2205}'),
+        Some('c' | 'C') => Ok('⌀'),
         _ => Err(invalid("not supported yet: percent formatting code")),
     }
 }
@@ -138,6 +138,13 @@ pub(super) fn mtext_or_raw(value: &str) -> Option<String> {
     decode(value, true, value.len().saturating_mul(4)).ok()
 }
 
+/// TEXT as the sketch import reads it: each `\P` is a line break, and the rest is decoded like the
+/// layered reader does, else `None` as for [`mtext_or_raw`].
+pub(super) fn text_or_raw(value: &str) -> Option<String> {
+    let lines: Option<Vec<_>> = value.split(r"\P").map(|line| decode(line, false, line.len().saturating_mul(4)).ok()).collect();
+    Some(lines?.join("\n"))
+}
+
 /// TEXT's untrimmed group 1 value.
 pub(super) fn decode_text_value(value: &str, max_encoded_bytes: usize, max_decoded_bytes: usize) -> Result<String> {
     if value.len() > max_encoded_bytes {
@@ -188,9 +195,16 @@ mod tests {
 
     #[test]
     fn literals_percent_cif_and_decode_once_retain_text_semantics() {
-        assert_eq!(decode_text_value("%%% %%d %%p %%c \\U+FFFF", 4096, 4096).unwrap(), "% ° ± \u{2205} \u{ffff}");
+        assert_eq!(decode_text_value("%%% %%d %%p %%c \\U+FFFF", 4096, 4096).unwrap(), "% ° ± ⌀ \u{ffff}");
         assert_eq!(decode_text_value("  \\U+0025\\U+0025d \\U+005CU+0041 \\P  ", 4096, 4096).unwrap(), "  %%d \\U+0041 \\P  ");
         assert_eq!(decode_text_value("trailing\\", 4096, 4096).unwrap(), "trailing\\");
+    }
+
+    #[test]
+    fn diameter_codes_keep_letters_and_empty_sets_distinct() {
+        let value = r"%%c6 %%C8 Ø ∅ \U+00D8 \U+2205 \U+2300 \U+0025\U+0025c";
+        assert_eq!(decode_text_value(value, 4096, 4096).unwrap(), "⌀6 ⌀8 Ø ∅ Ø ∅ ⌀ %%c");
+        assert_eq!(decode_mtext_values([(3, "%%"), (1, "c6 %%C8 Ø ∅")], 4096, 4096, 2).unwrap(), "⌀6 ⌀8 Ø ∅");
     }
 
     #[test]

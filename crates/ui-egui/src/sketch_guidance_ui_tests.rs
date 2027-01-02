@@ -12,7 +12,7 @@ fn step(h: &mut Harness, value: Value) {
 }
 fn fixture() -> Harness {
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.preferences.sketch_mirror_auto_line = false; // Exercise manual reference picking.
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
@@ -313,7 +313,7 @@ fn sketch_modify_keeps_custom_point_ids_that_contain_colons() {
 fn tracking_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
         ("sketch.rectangle.two_point", json!({"p0":[-30,-20],"p1":[30,20]})),
@@ -387,7 +387,7 @@ fn a_corner_starts_a_guide_while_drawing_unless_turned_off() {
 fn a_rectangle_snaps_to_an_infinite_line_crossing() {
     use cad_values::Vec2;
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     for (command, params) in [
         ("sketch.create", json!({"plane":"XY"})),
         ("sketch.construction_line.vertical", json!({"at":[20,40]})),
@@ -549,7 +549,7 @@ fn tracking_does_not_leak_outside_the_viewport_or_into_another_sketch() {
 fn lining_up_fixture(points: &[(&str, Value)]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     assert!(!h.app.preferences.sketch_align_points, "off unless turned on");
     h.app.preferences.sketch_align_points = true;
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -763,13 +763,83 @@ fn a_point_near_a_visible_grid_intersection_snaps_to_it_7114() {
     assert_eq!(hover, at, "the point lands on the visible grid intersection");
 }
 
+/// #41286: with "Snap to the grid's visible crossings" off, a point and the free coordinate of a
+/// lined-up point land on a tenth of the drawn step, not on the drawn lines. Snap off (Sketch
+/// Palette) only frees the point that lines up with nothing.
+#[test]
+fn a_point_between_the_grid_lines_snaps_to_a_tenth_with_the_preference_off_41286() {
+    let mut h = lining_up_fixture(&[("sketch.point", json!({"point":[3.7,100.3]}))]);
+    h.call("ui.camera", json!({"target":[25,60,0],"distance":1000}));
+    h.frames(3);
+    let drawn = solidcraft_engine::view::sketch_grid_step(h.app.cam.half_height()).0;
+    assert!((drawn - 10.0).abs() < 1e-9, "the view draws the 10 mm lines: {drawn}");
+    step(&mut h, json!({"start":"sketch.point"}));
+    // (visible crossings, Snap, where a mid-cell pointer lands, where one level with the point lands)
+    for (visible, snap, free, lined) in [
+        (true, true, [40.0, 30.0], [40.0, 100.3]),
+        (false, true, [43.0, 27.0], [43.0, 100.3]),
+        (true, false, [43.2, 26.9], [40.0, 100.3]),
+        (false, false, [43.2, 26.9], [43.0, 100.3]),
+    ] {
+        h.app.preferences.sketch_snap_to_visible_grid = visible;
+        h.app.run("sketch.options", json!({"snap":snap})).unwrap();
+        for (pointer, lands) in [([43.2, 26.9], free), ([43.2, 101.5], lined)] {
+            step(&mut h, json!({"move":{"sketch":pointer}}));
+            let at = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+            // A point left at the cursor is only as exact as the screen position.
+            let within = if snap { 1e-9 } else { 1e-3 };
+            assert!(
+                at.dist(Vec2::new(lands[0], lands[1])) < within,
+                "visible crossings {visible}, snap {snap}: {pointer:?} landed at {at:?}, not {lands:?}"
+            );
+        }
+    }
+}
+
+/// #2604: a fixed snap step holds at every zoom, for a free point and for the free coordinate of
+/// a lined-up one, whichever way the grid snaps. Snap off frees the point that lines up with nothing.
+#[test]
+fn a_fixed_snap_step_holds_at_every_zoom_2604() {
+    let mut h = lining_up_fixture(&[("sketch.point", json!({"point":[3.7,100.3]}))]);
+    step(&mut h, json!({"start":"sketch.point"}));
+    h.call("ui.prefs", json!({"sketch_snap_step_mm": 2.5}));
+    for distance in [600, 1000] {
+        h.call("ui.camera", json!({"target":[25,60,0],"distance":distance}));
+        h.frames(3);
+        for (visible, snap, free) in [(true, true, [42.5, 27.5]), (false, true, [42.5, 27.5]), (true, false, [43.2, 26.9])] {
+            h.app.preferences.sketch_snap_to_visible_grid = visible;
+            h.app.run("sketch.options", json!({"snap":snap})).unwrap();
+            for (pointer, lands) in [([43.2, 26.9], free), ([43.2, 101.0], [42.5, 100.3])] {
+                step(&mut h, json!({"move":{"sketch":pointer}}));
+                let at = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+                let within = if snap { 1e-9 } else { 1e-3 };
+                assert!(
+                    at.dist(Vec2::new(lands[0], lands[1])) < within,
+                    "distance {distance}, visible crossings {visible}, snap {snap}: {pointer:?} landed at {at:?}, not {lands:?}"
+                );
+            }
+        }
+    }
+    // The values the control channel refuses leave the step alone; zero goes back to the grid.
+    for bad in [-1.0, 0.0001, 5000.0] {
+        assert!(crate::prefs::control(&mut h.app, &json!({"sketch_snap_step_mm": bad})).is_err(), "{bad}");
+        assert_eq!(h.app.preferences.sketch_snap_step_mm, 2.5);
+    }
+    h.call("ui.prefs", json!({"sketch_snap_step_mm": 0}));
+    assert_eq!(crate::prefs::sketch_snap_step(&h.app.preferences), None);
+    // A saved step out of range refuses no other setting, and goes back to the grid.
+    h.app.preferences.sketch_snap_step_mm = 5000.0;
+    h.call("ui.prefs", json!({"length_decimals": 4}));
+    assert_eq!((h.app.preferences.length_decimals, h.app.preferences.sketch_snap_step_mm), (4, 0.0));
+}
+
 /// A box with a Ø6 hole at (15, 20), seen from the top, and a sketch on XY under it.
 fn holed_box_sketch() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.set_origin_shown(false);
     h.app.ui.show_browser = false;
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
     h.app.run("solid.cylinder", json!({"radius": 3, "height": 12, "base": [15, 20, -1], "operation": "cut"})).unwrap();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -804,6 +874,26 @@ fn sketch_point_snaps_to_a_model_holes_woken_centre() {
         let placed = pts[before];
         assert_eq!(placed.dist(centre) < 1e-6, on, "snap points {on}: {placed:?}");
     }
+}
+
+/// #9678: on a plane above a round part that stands on the origin, a click on the part's woken
+/// centre lands on the sketch's origin, where that centre projects to, seen from the side too.
+#[test]
+fn a_woken_centre_below_the_plane_lands_on_the_sketchs_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":12,"height":10,"base":[0,0,0],"body_name":"Round","operation":"new"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap();
+    h.call("ui.camera", json!({"target":[0,0,10],"yaw":-0.785,"pitch":0.9,"distance":120}));
+    h.settle();
+    h.app.start("sketch.circle.center");
+    step(&mut h, json!({"move":{"world":[12,0,10]}}));
+    assert!(!h.app.viewport.woken.points.is_empty(), "the rim wakes its centre");
+    step(&mut h, json!({"click":{"world":[0.4,0.3,10]}}));
+    step(&mut h, json!({"click":{"sketch":[-30,0]}}));
+    let world = h.app.session.world_state().unwrap();
+    let sketch = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let Some(solidcraft_engine::sketch::CurveKind::Circle { c, .. }) = sketch.curves.first().map(|c| c.kind.clone()) else { panic!("a circle") };
+    assert!(sketch.points[c].pos.dist(Vec2::ZERO) < 1e-9, "{:?}", sketch.points[c].pos);
 }
 
 /// In a sketch, Shift targets a midpoint, so it doesn't keep the woken snap points the way it

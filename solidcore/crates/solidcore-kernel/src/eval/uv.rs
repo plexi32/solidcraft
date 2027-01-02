@@ -78,28 +78,7 @@ pub fn closed_curve(c: &EvalCurve) -> bool {
         && same_point(ctrl.first(), ctrl.last(), extent)
 }
 
-/// Whether the tensor spline closes on itself along each direction: its knots clamped at both
-/// ends of that direction (so its boundary rows are its edges) and its first and last control
-/// rows the same points with the same weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
-/// A degree whose required knot count overflows cannot close in that direction.
-pub fn closed(
-    degree: [usize; 2],
-    knots: &[Vec<f64>; 2],
-    count: [usize; 2],
-    ctrl: &[[f64; 4]],
-) -> [bool; 2] {
-    let [nu, nv] = count;
-    if nu.checked_mul(nv) != Some(ctrl.len()) || nu < 2 || nv < 2 {
-        return [false; 2];
-    }
-    let Some(extent) = net_extent(ctrl) else {
-        return [false; 2];
-    };
-    let same = |a, b| same_point(ctrl.get(a), ctrl.get(b), extent);
-    let u = clamped(degree[0], nu, &knots[0]) && (0..nv).all(|j| same(j * nu, j * nu + nu - 1));
-    let v = clamped(degree[1], nv, &knots[1]) && (0..nu).all(|i| same(i, (nv - 1) * nu + i));
-    [u, v]
-}
+pub use solidcore_nurbs::plan::uv::closed;
 
 fn cartesian(c: &[f64; 4]) -> Option<Vec3> {
     (c[3] != 0.0).then(|| Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]))
@@ -192,10 +171,16 @@ impl Domain {
 /// Damped Gauss–Newton (Levenberg–Marquardt) for the parameters nearest to `p`, from `start`.
 /// Returns the parameters and their distance to `p`.
 fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f64; 2], f64)> {
+    const INITIAL_DAMPING: f64 = 1e-6;
+    // Measure convergence in fractions of the intervals only when the two
+    // spans differ vastly, so a large u coordinate cannot hide a step in v
+    // while ordinary domains keep their exact stopping criterion.
+    let [du, dv] = s.spline_spans();
+    let skewed_spans = du.min(dv) < INITIAL_DAMPING * du.max(dv);
     let mut uv = dom.clamp(start);
     let (mut q, mut su, mut sv) = s.derivs(uv[0], uv[1])?;
     let mut dist = q.dist(p);
-    let mut lambda = 1e-6;
+    let mut lambda = INITIAL_DAMPING;
     for _ in 0..60 {
         let r = p - q;
         let (a, b, c) = (su.len2(), su.dot(sv), sv.len2());
@@ -204,22 +189,48 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         if !(scale > 0.0) || !scale.is_finite() {
             break;
         }
-        let (a2, c2) = (a + lambda * scale, c + lambda * scale);
+        // Keep the isotropic step in native parameters. On a long knot
+        // interval one column can be so slow that even the minimum damping
+        // overwhelms it. Cap its initial damping at its own squared speed only
+        // when the knot intervals themselves are skewed, letting later changes
+        // of lambda scale both penalties together. A zero column needs a
+        // positive pivot to move away from a pole.
+        let damp = |x: f64| {
+            let weight = if skewed_spans && x > 0.0 {
+                scale.min(x / INITIAL_DAMPING)
+            } else {
+                scale
+            };
+            x + lambda * weight
+        };
+        let (a2, c2) = (damp(a), damp(c));
         let det = a2 * c2 - b * b;
         if !(det.abs() > 0.0) {
             break;
         }
-        let step = [(c2 * g0 - b * g1) / det, (a2 * g1 - b * g0) / det];
-        let next = dom.clamp([uv[0] + step[0], uv[1] + step[1]]);
-        let Some((nq, nsu, nsv)) = s.derivs(next[0], next[1]) else {
+        let [u, v] = uv;
+        let step_u = (c2 * g0 - b * g1) / det;
+        let step_v = (a2 * g1 - b * g0) / det;
+        let next @ [nu, nv] = dom.clamp([u + step_u, v + step_v]);
+        let Some((nq, nsu, nsv)) = s.derivs(nu, nv) else {
             break;
         };
         let nd = nq.dist(p);
         if nd <= dist {
-            let moved = (next[0] - uv[0]).abs() + (next[1] - uv[1]).abs();
+            let (moved, limit) = if skewed_spans {
+                (
+                    (nu - u).abs() / du + (nv - v).abs() / dv,
+                    1e-15 * (1.0 + nu.abs() / du + nv.abs() / dv),
+                )
+            } else {
+                (
+                    (nu - u).abs() + (nv - v).abs(),
+                    1e-15 * (1.0 + nu.abs() + nv.abs()),
+                )
+            };
             (uv, q, su, sv, dist) = (next, nq, nsu, nsv, nd);
             lambda = (lambda * 0.1).max(1e-12);
-            if moved <= 1e-15 * (1.0 + uv[0].abs() + uv[1].abs()) {
+            if moved <= limit {
                 break;
             }
         } else {
@@ -289,6 +300,12 @@ pub fn project(
     hint: Option<[f64; 2]>,
     accept: f64,
 ) -> Option<[f64; 2]> {
+    if let EvalSurface::Nurbs(n) = s {
+        // The spline keeps one grid, over its own domain: a restricted domain gets its own.
+        if *dom == domain(s) {
+            return project_with(s, dom, n.starts(), p, hint, accept);
+        }
+    }
     project_with(s, dom, &Starts::default(), p, hint, accept)
 }
 
@@ -324,6 +341,36 @@ pub fn project_with(
         return None;
     }
     let grid = starts.of(s, dom);
+    if grid.is_empty() {
+        return best.filter(|(_, d)| *d <= accept).map(|(uv, _)| uv);
+    }
+    let by_distance = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    // Fast path: when `accept.is_finite()`, try the single closest grid point first (exact same
+    // tie-break as sorting `near`) so the common case where the nearest start converges avoids
+    // allocating and partially sorting up to `MAX_STARTS` entries.
+    let mut tried_first: Option<usize> = None;
+    if accept.is_finite() {
+        let mut first_best: Option<(f64, usize)> = None;
+        for (i, (q, _)) in grid.iter().enumerate() {
+            let cand = ((*q - p).len2(), i);
+            if first_best.is_none_or(|cur| by_distance(&cand, &cur).is_lt()) {
+                first_best = Some(cand);
+            }
+        }
+        if let Some((_, idx)) = first_best {
+            tried_first = Some(idx);
+            if let Some((_, start)) = grid.get(idx) {
+                if let Some((uv, d)) = newton(s, dom, p, *start) {
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((uv, d));
+                    }
+                }
+                if best.is_some_and(|(_, d)| d <= accept) {
+                    return best.map(|(uv, _)| uv);
+                }
+            }
+        }
+    }
     // The nearest starts first (in grid order where equally near), until one converges within
     // `accept`: where turns of a surface pass close to each other (a thread's root band a tenth
     // of a millimetre from the next turn's), the nearest few can all lie on the wrong turn.
@@ -332,16 +379,18 @@ pub fn project_with(
         .enumerate()
         .map(|(i, (q, _))| ((*q - p).len2(), i))
         .collect();
-    let by_distance = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
     if near.len() > NEWTON_STARTS {
         near.select_nth_unstable_by(NEWTON_STARTS, by_distance);
         near.truncate(NEWTON_STARTS);
     }
     near.sort_by(by_distance);
-    for start in near
-        .iter()
-        .filter_map(|(_, i)| grid.get(*i).map(|(_, uv)| uv))
-    {
+    for (_, i) in &near {
+        if tried_first == Some(*i) {
+            continue;
+        }
+        let Some((_, start)) = grid.get(*i) else {
+            continue;
+        };
         if let Some((uv, d)) = newton(s, dom, p, *start) {
             if best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((uv, d));
@@ -530,6 +579,25 @@ mod tests {
     }
 
     #[test]
+    fn projection_can_leave_a_pole_along_the_nonzero_tangent() {
+        // S = (uv, v, 0). At v = 0 the u column vanishes.
+        let s = EvalSurface::nurbs(
+            [1, 1],
+            [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+            [2, 2],
+            vec![
+                [0., 0., 0., 1.],
+                [0., 0., 0., 1.],
+                [0., 1., 0., 1.],
+                [1., 1., 0., 1.],
+            ],
+        );
+        let p = Vec3::new(0.25, 0.5, 0.);
+        let (_, distance) = newton(&s, &domain(&s), p, [0.5, 0.]).unwrap();
+        assert!(distance < 1e-12);
+    }
+
+    #[test]
     fn projects_points_back_to_their_parameters() {
         let s = cylinder();
         let dom = domain(&s);
@@ -565,7 +633,7 @@ mod tests {
                         c[0] + last[0],
                         c[1] + last[1],
                         c[2] + last[2],
-                        c[3] + last[3],
+                        c[3] + if z == 0.0 { last[3] } else { 0.0 },
                     ]
                 } else {
                     *c
@@ -574,6 +642,47 @@ mod tests {
             }
         }
         EvalSurface::nurbs([2, 1], [u_knots, vec![0.0, 0.0, 1.0, 1.0]], [6, 2], ctrl)
+    }
+
+    #[test]
+    fn proportional_ring_weights_preserve_the_net_and_wrap_both_ways() {
+        let knots = vec![0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1.];
+        let EvalSurface::Nurbs(ring) = ring([0.; 4], knots.clone()) else {
+            panic!("a spline")
+        };
+        let ctrl = ring.ctrl();
+        for (factor, scale) in [(1. + 1e-6, 1.), (0.5, 8.), (2., 0.125)] {
+            let mut net = ctrl.to_vec();
+            for (i, h) in net.iter_mut().enumerate() {
+                let w = if i % 6 == 5 { factor * scale } else { scale };
+                *h = h.map(|x| x * w);
+            }
+            let s = EvalSurface::nurbs(
+                [2, 1],
+                [knots.clone(), vec![0., 0., 1., 1.]],
+                [6, 2],
+                net.clone(),
+            );
+            let EvalSurface::Nurbs(kept) = &s else {
+                unreachable!()
+            };
+            assert_eq!(kept.ctrl(), net.as_slice());
+            let dom = domain(&s);
+            assert_eq!(dom.period, [Some(1.), None]);
+            for (u, outside) in [(0.02, 1.02), (0.98, -0.02)] {
+                let p = s.derivs(u, 0.4).unwrap().0;
+                assert!(s.derivs(outside, 0.4).unwrap().0.dist(p) < 1e-12);
+                let uv = project(&s, &dom, p, Some([1. - u, 0.4]), 1e-9).unwrap();
+                assert!((unwrap(uv[0], u, dom.period[0]) - u).abs() < 1e-9);
+                assert!((uv[1] - 0.4).abs() < 1e-9);
+            }
+            // Keep the Cartesian endpoint fixed but spoil the common ratio.
+            net[5] = net[5].map(|x| x * (1. + 2e-9));
+            assert_eq!(
+                closed([2, 1], &[knots.clone(), vec![0., 0., 1., 1.]], [6, 2], &net),
+                [false; 2]
+            );
+        }
     }
 
     #[test]
@@ -721,5 +830,77 @@ mod tests {
         let tau = std::f64::consts::TAU;
         assert!((unwrap(0.1, tau - 0.1, Some(tau)) - (tau + 0.1)).abs() < 1e-12);
         assert_eq!(unwrap(0.1, 6.0, None), 0.1);
+    }
+
+    #[test]
+    fn project_cached_nurbs_starts_and_nearest_fast_path_match_fresh() {
+        // Bi-quadratic curved NURBS patch: verify cached `Nurbs::starts()` + single-nearest
+        // fast path in `project_with` produce bit-identical UV to fresh `Starts::default()`.
+        let knots = [
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ];
+        let mut ctrl = Vec::with_capacity(9);
+        for iv in 0..3 {
+            let v = f64::from(iv) * 0.5;
+            for iu in 0..3 {
+                let u = f64::from(iu) * 0.5;
+                let z = 0.4 * (u - 0.5) * (u - 0.5) - 0.3 * (v - 0.5) * (v - 0.5) + 0.15 * u * v;
+                ctrl.push([u * 10.0, v * 10.0, z * 10.0, 1.0]);
+            }
+        }
+        let s = EvalSurface::nurbs([2, 2], knots, [3, 3], ctrl);
+        let dom = domain(&s);
+        for &(u, v, dz) in &[
+            (0.12, 0.87, 0.0),
+            (0.53, 0.41, 1e-5),
+            (0.95, 0.05, -2e-4),
+            (0.31, 0.69, 0.25),
+        ] {
+            let (base, _, _) = s.derivs(u, v).expect("evaluates");
+            let p = Vec3::new(base.x, base.y, base.z + dz);
+            for accept in [1e-3, 1e-6, f64::INFINITY] {
+                let via_cached = project(&s, &dom, p, None, accept);
+                let fresh_starts = Starts::default();
+                let via_fresh = project_with(&s, &dom, &fresh_starts, p, None, accept);
+                assert_eq!(
+                    via_cached.map(|q| [q[0].to_bits(), q[1].to_bits()]),
+                    via_fresh.map(|q| [q[0].to_bits(), q[1].to_bits()]),
+                    "mismatch at ({u}, {v}, dz={dz}, accept={accept})"
+                );
+            }
+        }
+    }
+
+    /// The spline's kept grid covers its own domain only: a projection over a corner of it
+    /// first must not leave a later whole-domain projection with that corner's starts.
+    #[test]
+    fn a_restricted_projection_does_not_narrow_the_kept_grid() {
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let ctrl = vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [0.0, 10.0, 0.0, 1.0],
+            [10.0, 10.0, 5.0, 1.0],
+        ];
+        let s = EvalSurface::nurbs([1, 1], knots, [2, 2], ctrl);
+        let full = domain(&s);
+        let corner = Domain {
+            range: [Some((0.0, 0.0)), Some((0.0, 0.0))],
+            period: full.period,
+        };
+        let kept =
+            |s: &EvalSurface| matches!(s, EvalSurface::Nurbs(n) if n.starts().0.get().is_some());
+        let off = Vec3::new(3.0, 4.0, 1.0);
+        let _ = project(&s, &corner, off, None, 1e-12);
+        assert!(
+            !kept(&s),
+            "a corner's grid is not kept for the whole spline"
+        );
+        let (far, _, _) = s.derivs(0.9, 0.8).expect("evaluates");
+        let fresh = project_with(&s, &full, &Starts::default(), far, None, 1e-9);
+        assert!(fresh.is_some());
+        assert_eq!(project(&s, &full, far, None, 1e-9), fresh);
+        assert!(kept(&s), "the whole domain's grid is kept");
     }
 }

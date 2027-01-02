@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 
 use super::check::whole;
 use super::motion_analysis::StudyStop;
+use super::motion_play::UnmovedJoint;
 use super::types::not_blank_pattern;
 use solidcraft_viewport::Camera;
 
@@ -656,13 +657,18 @@ pub struct AnimationExported {
     pub bytes: usize,
     /// What drew the frames: `cpu` for the CPU rasterizer.
     pub renderer: &'static str,
-    /// What frames drawn by the CPU rasterizer lack. Absent otherwise.
+    /// What frames drawn by the CPU rasterizer lack, and that an exploded view moves no part
+    /// that is shown. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<&'static str>,
+    pub warning: Option<String>,
     #[serde(flatten)]
     pub stop: StudyStop,
     /// Where two parts in a contact set touched and stopped the motion, or `null`.
     pub stopped_by_contact: Option<Map<String, Value>>,
+    /// The driven joints that can move nothing, each with why, as `motion.play` names them: the
+    /// frames show them standing still.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmoved: Vec<UnmovedJoint>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

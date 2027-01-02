@@ -16,6 +16,7 @@ pub mod p6;
 pub mod p7;
 pub mod p8;
 pub mod p9;
+pub mod refused_vertex_run;
 pub mod shared_vertex_run;
 pub mod witness;
 
@@ -30,6 +31,7 @@ pub use p1::{
     MAX_INTERVALS,
 };
 pub use p2::{refine_cci_to_surfaces, RefineCci, ResetOptions};
+pub(crate) use p3::run_along_gap_bound;
 pub use p3::{
     change_edge_point_class_to_near_vertex, curve_is_degenerate, fix_problems_by_squeezing,
     EdgeToleranceRaise, FoundInterval, NO_INTERVAL,

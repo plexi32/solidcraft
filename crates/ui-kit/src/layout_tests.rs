@@ -549,6 +549,56 @@ fn row_label_tooltips_override_full_label_text_only_inside_their_scope() {
     }
 }
 
+/// A finding too long for its cell shows its whole text under the pointer, and shows it once: its label, cut short, told it too.
+#[test]
+fn a_finding_cut_short_tells_its_whole_text_once() {
+    let long = "W1: the shortest length of the fillet is full size over 12.00 mm, under the 30.00 mm that carry load";
+    let finding = |id: &str, label: &str, value: &str| crate::DetailFinding {
+        id: id.into(),
+        label: label.into(),
+        value: value.into(),
+        warning: false,
+        target: false,
+    };
+    let card = crate::Details {
+        findings_title: "Findings".into(),
+        findings: vec![finding("1:0", long, "12.00 mm / 30.00 mm of the whole length"), finding("2:0", "W2", "1")],
+        ..Default::default()
+    };
+    let ctx = crate::test_support::context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let paint = |events| {
+        raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 500.0))),
+                time: Some(ctx.cumulative_frame_nr() as f64 / 15.0),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                crate::details(ui, "findings", &card, 400.0, None);
+            },
+        )
+    };
+    for _ in 0..3 {
+        paint(vec![]);
+    }
+    for whole in card.findings.iter().flat_map(|row| [&row.label, &row.value]) {
+        let output = paint(vec![egui::Event::PointerGone]);
+        let text = text_shapes(&output).find(|text| text.galley.text() == whole).expect("the cell's text");
+        let at = text.pos + text.galley.size() / 2.0;
+        paint(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..3 {
+            paint(vec![]);
+        }
+        let output = paint(vec![]);
+        let count = text_shapes(&output).filter(|text| text.galley.text() == whole).count();
+        assert_eq!(count, 2, "{whole}: in its cell and once under the pointer");
+    }
+}
+
 #[test]
 fn row_height_and_label_column_are_fixed_for_long_labels_and_expressions() {
     let ctx = crate::test_support::context();
@@ -805,6 +855,39 @@ fn elided_list_row_shows_full_text_on_hover() {
     );
 }
 
+/// A section heading cut to the dialog's width shows all of it on hover, as a caption does
+/// (#30209): a refused-faces group heading such as "Rounds that can't follow the drafted walls".
+#[test]
+fn elided_section_heading_shows_full_text_on_hover() {
+    let ctx = crate::test_support::context();
+    let title = "Rounds that can't follow the drafted walls";
+    let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+        time: Some(time),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+        events,
+        ..Default::default()
+    };
+    let draw = |ui: &mut Ui| {
+        ui.set_max_width(140.0);
+        section_heading(ui, title);
+    };
+    let initial = crate::test_support::raw_frame(&ctx, input(0.0, vec![]), draw);
+    assert!(
+        crate::test_support::text_shapes(&initial).any(|t| t.galley.text() == title.to_uppercase() && t.galley.elided),
+        "the long heading should be elided at 140 pt"
+    );
+    let rect = registry::rect_of(&format!("dialog:heading:{title}")).expect("heading rect");
+    let hover = egui::pos2(rect.left() + 16.0, rect.center().y);
+    let mut output = crate::test_support::raw_frame(&ctx, input(0.1, vec![egui::Event::PointerMoved(hover)]), draw);
+    for step in 1..=4 {
+        output = crate::test_support::raw_frame(&ctx, input(0.1 + step as f64 * 0.25, vec![]), draw);
+    }
+    assert!(
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text() == title && !t.galley.elided),
+        "hovering an elided heading must show its full text"
+    );
+}
+
 /// #9083: a theme name too long for its card (an imported theme can be named anything) is cut
 /// with an ellipsis on the card, and hovering the card shows the whole name.
 #[test]
@@ -910,4 +993,18 @@ fn list_row_with_detail_wraps_narrow_and_stays_single_line_when_wide() {
         crate::test_support::text_shapes(&plain).any(|s| s.galley.text() == "Pattern 1 · Feature (3 bodies)" && s.galley.elided),
         "list_row_inked must elide without string-sniffing"
     );
+}
+
+/// #9083: the Inspect cards and Break View cut "Pull direction" and "Shortening direction" off
+/// beside controls with room to spare.
+#[test]
+fn a_fitted_form_shows_its_longest_label_in_full() {
+    for (labels, cut) in [(&["Pull direction", "Shortening direction"][..], false), (&["Angle"][..], true)] {
+        let output = frame_output(&context(), vec![], |ui| {
+            ui.set_width(264.0);
+            fitted_form(ui, labels, |ui| row(ui, "Shortening direction", |_| {}));
+        });
+        let shown = text_shapes(&output).any(|text| text.galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == '…')));
+        assert_eq!(shown, cut, "a column made for {labels:?}");
+    }
 }

@@ -238,9 +238,9 @@ fn condition(doc: &Document, values: &BTreeMap<String, expr::Value>, value: &Rul
             Ok(match operator {
                 RuleOperator::Eq => close(a, b),
                 RuleOperator::Ne => !close(a, b),
-                RuleOperator::Lt => a < b,
+                RuleOperator::Lt => a < b && !close(a, b),
                 RuleOperator::Le => a <= b || close(a, b),
-                RuleOperator::Gt => a > b,
+                RuleOperator::Gt => a > b && !close(a, b),
                 RuleOperator::Ge => a >= b || close(a, b),
             })
         }
@@ -341,7 +341,25 @@ impl Document {
             let matched =
                 condition(self, &values, &rule.condition, rule.length_unit.as_deref()).map_err(|e| invalid(&format!("rule `{}`: {e}", rule.name)))?;
             if matched && !self.restriction_holds(&values, &rule.effect, rule.length_unit.as_deref())? {
-                return Err(invalid(&format!("rule `{}` restricts the final value", rule.name)));
+                let parameter = match &rule.effect {
+                    RuleEffect::ParameterRange { parameter, .. } | RuleEffect::AllowParameterValues { parameter, .. } => parameter,
+                    _ => continue,
+                };
+                let detail = values
+                    .get(parameter)
+                    .and_then(|value| {
+                        let kind = value.kind()?;
+                        let unit = self
+                            .param(parameter)
+                            .map(|p| p.unit.as_str())
+                            .filter(|unit| expr::unit_info(unit).is_some_and(|(unit_kind, _)| unit_kind == kind))
+                            .unwrap_or_else(|| kind.default_unit());
+                        let (_, scale) = expr::unit_info(unit)?;
+                        let suffix = if kind == expr::Kind::Unitless { String::new() } else { format!(" {unit}") };
+                        Some(format!(": {parameter} = {}{suffix}", value.v / scale))
+                    })
+                    .unwrap_or_default();
+                return Err(invalid(&format!("rule `{}` restricts the final value{detail}", rule.name)));
             }
         }
         Ok(())
@@ -618,6 +636,47 @@ mod tests {
     }
     fn rule(id: &str, condition: RuleCondition, effect: RuleEffect) -> ConfigRule {
         ConfigRule { id: id.into(), name: id.into(), enabled: true, length_unit: None, enforce_on_edit: false, condition, effect }
+    }
+    /// #39409: 3 in comes out as 76.19999999999999 mm, so at 76.2 mm the two are equal.
+    #[test]
+    fn the_six_comparisons_agree_at_the_limit_in_mixed_units() {
+        let mut doc = design();
+        doc.set_param("width", "76.2 mm", None, None).unwrap();
+        let values = doc.param_values().0;
+        for (operator, holds) in [
+            (RuleOperator::Eq, true),
+            (RuleOperator::Ne, false),
+            (RuleOperator::Lt, false),
+            (RuleOperator::Le, true),
+            (RuleOperator::Gt, false),
+            (RuleOperator::Ge, true),
+        ] {
+            let c = RuleCondition::Parameter { parameter: "width".into(), operator, expression: "3 in".into() };
+            assert_eq!(condition(&doc, &values, &c, None).unwrap(), holds, "{operator:?}");
+        }
+    }
+
+    #[test]
+    fn edit_limit_error_reports_evaluated_values_in_parameter_units() {
+        let mut doc = design();
+        doc.set_param("count", "2 * 3", Some("none"), None).unwrap();
+        let mut allowed =
+            rule("allowed", RuleCondition::Always, RuleEffect::AllowParameterValues { parameter: "count".into(), expressions: vec!["2".into()] });
+        allowed.enforce_on_edit = true;
+        doc.configs.rules = vec![allowed];
+        let message = doc.check_edit_limits().unwrap_err().to_string();
+        assert!(message.ends_with("count = 6"), "{message}");
+
+        doc.set_param("length", "50.8 mm", Some("in"), None).unwrap();
+        let mut range = rule(
+            "range",
+            RuleCondition::Always,
+            RuleEffect::ParameterRange { parameter: "length".into(), minimum: "0 in".into(), maximum: "1 in".into() },
+        );
+        range.enforce_on_edit = true;
+        doc.configs.rules = vec![range];
+        let message = doc.check_edit_limits().unwrap_err().to_string();
+        assert!(message.ends_with("length = 2 in"), "{message}");
     }
     #[test]
     fn suppression_without_column_depends_only_on_new_row() {

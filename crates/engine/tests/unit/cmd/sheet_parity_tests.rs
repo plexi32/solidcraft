@@ -85,6 +85,207 @@ fn flat_area(f: &Value) -> f64 {
     loops("outline") - loops("cutouts")
 }
 
+/// The outside lips of a guard are two degrees flatter than the middle one.
+fn guard_lips(gap: Option<f64>) -> (Session, [[f64; 3]; 3]) {
+    let mut s = crate::session();
+    if let Some(gap) = gap {
+        run(&mut s, "sheet.manage_rules", json!({"name":"Guard","gap":gap,"active":true}));
+    }
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Section"}));
+    run(&mut s, "sketch.line", json!({"points":[[-80,51.961524227],[-50,0],[50,0],[80,51.961524227]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type":"contour","sketch":"Section","curves":["l1","l2","l3"],"distance":40}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "edges":[{"point":[-65.360844,40,-26.605762],"angle":43}, [0,40,0], {"point":[65.360844,40,-26.605762],"angle":43}],
+            "angle":45, "height":16
+        }),
+    );
+    let points = [[-58.191001, 49.996663, -34.667945], [0.0, 49.545942, -10.581475], [58.191001, 49.996663, -34.667945]];
+    (s, points)
+}
+
+/// Intersecting the return planes alone leaves one leg taking almost the
+/// whole cut near the coplanar position.
+#[test]
+fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
+    use solidcraft_feature_sheet_metal::{JointKind, Lap};
+    use solidcraft_geom::prelude::*;
+
+    let (s, points) = guard_lips(None);
+    let parents = s.model.state().surface_sheets[0].sheet.panels.len();
+    for angle in [47.5, 43.0, 52.0] {
+        let mut area = None;
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let mut trial = s.scratch();
+            let edges = order.map(|i| points[i]);
+            run(&mut trial, "sheet.flange", json!({"edges":edges,"angle":angle,"height":12}));
+            assert!(no_errors(&trial));
+            let state = trial.model.state();
+            let body = &state.bodies[0].body;
+            assert_eq!(body.shell_count(), 1);
+            assert!(body.validity().is_empty());
+            let joints = &state.surface_sheets[0].sheet.joints;
+            let inclination = |trim: &[cad_values::Vec2], panel| {
+                let bend = joints.iter().find(|j| j.b.panel == panel && matches!(j.kind, JointKind::Bend(_))).unwrap();
+                let direction = (trim[1] - trim[0]).normalized().unwrap();
+                direction.dot(bend.b.dir).abs().clamp(0.0, 1.0).det_acos().to_degrees()
+            };
+            let mut corners = 0;
+            for j in joints.iter().filter(|j| j.a.panel >= parents && j.b.panel >= parents) {
+                let JointKind::Rip(rip) = &j.kind else { continue };
+                assert!(matches!(rip.lap, Lap::Miter { .. }));
+                let a = inclination(&rip.edges.0, j.a.panel);
+                let b = inclination(&rip.edges.1, j.b.panel);
+                assert!((a - b).abs() < 3.0, "{angle}°, {order:?}: {a}° and {b}°");
+                corners += 1;
+            }
+            assert_eq!(corners, 2, "{angle}°, {order:?}");
+            let blank = flat(&mut trial);
+            assert_eq!(blank["outline"].as_array().unwrap().len(), 1);
+            let measured = flat_area(&blank);
+            assert!(measured > 0.0);
+            if let Some(first) = area {
+                assert!(rel(first, measured) < 1e-7, "{angle}°: {first} and {measured}");
+            }
+            area = Some(measured);
+            run(&mut trial, "sheet.export_dxf", json!({}));
+            if angle == 47.5 && order == [0, 1, 2] {
+                let mut record: Value = serde_json::from_str(&trial.doc.to_json()).unwrap();
+                let reopen = |v: &Value| {
+                    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap());
+                    s.refresh();
+                    assert!(no_errors(&s));
+                    s
+                };
+                let mut fresh = reopen(&record);
+                assert!(rel(flat_area(&flat(&mut fresh)), measured) < 1e-7);
+                // Before this change both corners were open. Replaying an
+                // older feature must not move either side of that blank.
+                let last = record["features"].as_array_mut().unwrap().last_mut().unwrap();
+                assert_eq!(last.as_object_mut().unwrap().remove("balance_returns"), Some(json!(true)));
+                let id = last["id"].clone();
+                let mut old = reopen(&record);
+                let open = |s: &Session| {
+                    let joints = &s.model.state().surface_sheets[0].sheet.joints;
+                    !joints.iter().any(|j| j.a.panel >= parents && j.b.panel >= parents)
+                };
+                assert!(open(&old));
+                run(
+                    &mut old,
+                    "timeline.redefine",
+                    json!({
+                        "feature":id,"command":"sheet.flange","params":{"edges":edges,"angle":angle,"height":14}
+                    }),
+                );
+                assert!(open(&old));
+                assert!(no_errors(&old));
+            }
+        }
+    }
+}
+
+#[test]
+fn nearly_coplanar_returns_keep_tear_relief_on_both_sides() {
+    use solidcraft_feature_sheet_metal::{JointKind, Relief};
+
+    let (mut s, edges) = guard_lips(Some(0.5));
+    let parents = s.model.state().surface_sheets[0].sheet.panels.len();
+    run(&mut s, "sheet.flange", json!({"edges":edges,"angle":47.5,"height":12,"corner_relief_shape":"tear"}));
+    assert!(no_errors(&s));
+    let state = s.model.state();
+    assert!(state.bodies[0].body.validity().is_empty());
+    let joints = &state.surface_sheets[0].sheet.joints;
+    let torn = joints
+        .iter()
+        .filter(|j| j.b.panel >= parents)
+        .map(|j| {
+            let JointKind::Bend(b) = &j.kind else { return 0 };
+            [&b.relief.0, &b.relief.1].iter().filter(|r| matches!(r, Relief::Tear { .. })).count()
+        })
+        .sum::<usize>();
+    // Two corners, each with a torn end on each of the adjoining returns.
+    assert_eq!(torn, 4);
+    assert_eq!(joints.iter().filter(|j| matches!(&j.kind, JointKind::Rip(r) if r.divider.is_some())).count(), 2);
+    assert_eq!(flat(&mut s)["outline"].as_array().unwrap().len(), 1);
+    run(&mut s, "sheet.export_dxf", json!({}));
+}
+
+#[test]
+fn nearly_coplanar_returns_keep_the_edited_gap_through_the_stock() {
+    use solidcraft_feature_sheet_metal::{EdgeFrom, JointKind};
+    use solidcraft_geom::prelude::*;
+
+    let (mut s, edges) = guard_lips(Some(0.5));
+    run(&mut s, "sheet.flange", json!({"edges":edges,"angle":47.5,"height":12}));
+    let state = s.model.state();
+    let sheet = &state.surface_sheets[0];
+    let joints = &sheet.sheet.joints;
+    let pair = joints.iter().find(|j| matches!(&j.kind, JointKind::Rip(r) if r.divider.is_some())).unwrap();
+    let panels = [pair.a.panel, pair.b.panel];
+    let [covering, covered] = panels.map(|i| {
+        let bend = joints.iter().position(|j| j.b.panel == i && matches!(j.kind, JointKind::Bend(_))).unwrap();
+        sheet.bend_source_edge(bend, &state.bodies[0]).unwrap()
+    });
+    // Fold the actual cut edges from the blank back into space. At each
+    // end the nearer of the two skins must clear the divider by half the gap.
+    let check = |s: &Session, gap: f64| {
+        assert!(no_errors(s));
+        let sheet = &s.model.state().surface_sheets[0];
+        let dev = sheet.develop().unwrap();
+        let frames = sheet.folded_places().unwrap();
+        let (j, joint) = sheet.sheet.joints.iter().enumerate().find(|(_, j)| [j.a.panel, j.b.panel] == panels).unwrap();
+        let JointKind::Rip(rip) = &joint.kind else { panic!() };
+        assert!(rip.source.is_none(), "a return made by Flange has no edge from Convert");
+        let divider = rip.divider.as_ref().unwrap();
+        let frame = frames[panels[0]].unwrap();
+        let (origin, normal) = (frame.point(divider.point), frame.vector(divider.normal));
+        for (i, side) in [(panels[0], 1.0), (panels[1], -1.0)] {
+            let panel = dev.panels[i].as_ref().unwrap();
+            let chart = dev.placements[i].unwrap().inverse();
+            let ends = panel
+                .region
+                .outer
+                .segs
+                .iter()
+                .zip(&panel.origins[0])
+                .find_map(|(seg, source)| match *seg {
+                    cad_values::Seg2::Line { a, b } if *source == EdgeFrom::Rip(j) && a.dist(b) > 5.0 => Some([a, b]),
+                    _ => None,
+                })
+                .unwrap();
+            for p in ends {
+                let depths = [0.0, sheet.sheet.thickness].map(|z| {
+                    let point = frames[i].unwrap().point(chart.point(p).extend(z));
+                    side * normal.dot(point - origin)
+                });
+                assert!((depths[0].min(depths[1]) - gap * 0.5).abs() < 1e-7, "panel {i}, gap {gap}: {depths:?}");
+            }
+        }
+    };
+    check(&s, 0.5);
+    let mut inline = s.scratch();
+    let id = s.doc.features.last().unwrap().id;
+    let corner = json!({"covering":covering,"covered":covered,"kind":"butt","gap":0.8});
+    run(&mut s, "sheet.corner_join", corner.clone());
+    check(&s, 0.8);
+    let mut restored = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    restored.refresh();
+    check(&restored, 0.8);
+    assert!(rel(flat_area(&flat(&mut s)), flat_area(&flat(&mut restored))) < 1e-7);
+    run(&mut restored, "sheet.export_dxf", json!({}));
+    // Editing the gap inside the flange dialog uses the same sources.
+    run(
+        &mut inline,
+        "timeline.redefine",
+        json!({"feature":id,"command":"sheet.flange","params":{"edges":edges,"angle":47.5,"height":12,"corners":[corner]}}),
+    );
+    check(&inline, 0.8);
+    assert!(rel(flat_area(&flat(&mut s)), flat_area(&flat(&mut inline))) < 1e-7);
+}
+
 fn flat_size(s: &mut Session) -> (f64, f64) {
     let f = flat(s);
     let v = |i: usize| f["flat_size_mm"][i].as_f64().unwrap_or(f64::NAN);
@@ -451,4 +652,136 @@ fn a_corner_relief_that_does_not_fit_or_is_too_small_is_left_out_with_a_note() {
         assert_eq!(w.matches(why).count(), 4, "{size}: {w}");
         assert!(rel(volume(&mut s), v0) < 1e-12, "{size}: {} vs {v0}", volume(&mut s));
     }
+}
+
+/// What a route made: the body's volume and box, its flat's area and two sizes and its bends'
+/// lengths, the sizes and the lengths least first.
+fn made(s: &mut Session) -> Vec<f64> {
+    let (v, b, f, (x, y)) = (volume(s), bbox(s), flat(s), flat_size(s));
+    let mut bends: Vec<f64> = bend_rows(s).into_iter().map(|row| row.2).collect();
+    bends.sort_by(f64::total_cmp);
+    let corners = ["min", "max"].into_iter().flat_map(|end| (0..3).map(|k| b[end][k].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>());
+    [v, flat_area(&f), x.min(y), x.max(y)].into_iter().chain(corners).chain(bends).collect()
+}
+
+/// The same part is the same metal, whichever tools made it and in whatever order (#34174): a 100
+/// x 60 floor in 2 mm sheet (R 2, K 0.44, a gap of 0.5) with a wall `front` high along its long
+/// edge and one `right` high along its short edge, the corner between them closed. The part made
+/// by each route, named.
+fn floor_and_two_walls(front: f64, right: f64) -> Vec<(&'static str, Vec<f64>)> {
+    let rule = json!({"name": "Same", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "0.5 mm", "active": true});
+    let (at_front, at_right) = (json!([50, 0, 2]), json!([100, 30, 2]));
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", rule.clone());
+        s
+    };
+    let floor = || {
+        let mut s = start();
+        base(&mut s, 100.0, 60.0);
+        s
+    };
+    let wall = |s: &mut Session, edge: &Value, height: f64| run(s, "sheet.flange", json!({"edges": [edge], "height": height}));
+
+    let mut one = floor();
+    let edges = json!([{"point": at_front, "height": front}, {"point": at_right, "height": right}]);
+    run(&mut one, "sheet.flange", json!({"edges": edges, "height": front}));
+    let mut front_first = floor();
+    wall(&mut front_first, &at_front, front);
+    wall(&mut front_first, &at_right, right);
+    let mut right_first = floor();
+    wall(&mut right_first, &at_right, right);
+    wall(&mut right_first, &at_front, front);
+    // The front wall and the floor drawn as an L and pushed out 100, then the right wall.
+    let mut contour = start();
+    run(&mut contour, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+    run(&mut contour, "sketch.line", json!({"points": [[0, front], [0, 0], [60, 0]]}));
+    run(&mut contour, "sketch.finish", json!({}));
+    let ell = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2"], "distance": 100, "orientation": "side1", "flip": true});
+    run(&mut contour, "sheet.flange", ell);
+    wall(&mut contour, &at_right, right);
+    let mut routes =
+        vec![("one flange", one), ("the front wall first", front_first), ("the right wall first", right_first), ("a contour and a flange", contour)];
+    if front == right {
+        // A block's floor, front and right side, its two edges between them bent.
+        let mut converted = start();
+        run(&mut converted, "solid.box", json!({"length": 100, "width": 60, "height": front, "body_name": "Part"}));
+        let skip = json!([[50, 30, front], [50, 60, front / 2.0], [0, 30, front / 2.0]]);
+        run(&mut converted, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": [[50, 0, 0], [100, 30, 0]]}));
+        // The first route's part, written to STEP and read back as a plain solid.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut source = floor();
+        run(&mut source, "sheet.flange", json!({"edges": [at_front, at_right], "height": front}));
+        run(&mut source, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut recognized = start();
+        run(&mut recognized, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let body = recognized.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+        // The middle of a bend's outside: 4 out from its axis, which lies 4 in from both faces.
+        let o = 4.0 - 4.0 / SQRT_2;
+        run(&mut recognized, "sheet.recognize", json!({"body": body, "face": [50, 30, 0], "bends": [[50, o, o], [100.0 - o, 30, o]]}));
+        routes.extend([("a block converted", converted), ("a solid recognized", recognized)]);
+    }
+    routes
+        .into_iter()
+        .map(|(route, mut s)| {
+            assert!(no_errors_or_warnings(&s), "{route}: {:?}", s.model.results);
+            (route, made(&mut s))
+        })
+        .collect()
+}
+
+/// Every route makes one part (#34174, step 51): the volume, the box, the flat and its bends come
+/// out the same from each. Two walls of one height, then two of different heights, which Convert
+/// and Recognize don't read from a block.
+#[test]
+fn the_same_part_is_the_same_metal_by_every_route() {
+    for (front, right, routes) in [(20.0, 20.0, 6), (20.0, 12.0, 4)] {
+        let parts = floor_and_two_walls(front, right);
+        assert_eq!(parts.len(), routes);
+        let (first, want) = &parts[0];
+        // By hand: each bend takes 2·4 − (π/2)(2 + 0.44·2) = 3.476107 off the sum of its two legs.
+        let bend = 8.0 - FRAC_PI_2 * 2.88;
+        assert!((want[2] - (60.0 + front - bend)).abs() < 1e-6 && (want[3] - (100.0 + right - bend)).abs() < 1e-6, "{first}: {want:?}");
+        assert!((want[0] - want[1] * 2.0).abs() < 0.01 * want[0], "{first} holds about its flat's material: {want:?}");
+        for (route, got) in &parts[1..] {
+            let same = got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6 * b.abs().max(1.0));
+            assert!(same, "{front} and {right} high, {route}: {got:?}\n{first}: {want:?}");
+        }
+    }
+}
+
+/// Convert's bend edges sent again by `timeline.edit` after the block changed size are the edges it
+/// bends. A block's floor, front and right side, the edges between them bent.
+#[test]
+fn bend_edges_sent_again_keep_the_edges_they_were_on() {
+    for (width, depth) in [("70", "130"), ("30", "60"), ("130", "60")] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Same", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "60"}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20, "body_name": "Part"}));
+        let skip = json!([[50, 30, 20], [50, 60, 10], [0, 30, 10]]);
+        let bends = json!([[50, 0, 0], [100, 30, 0]]);
+        let id = run(&mut s, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": bends}))["feature"].as_u64().unwrap();
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+        assert!(no_errors(&s), "{width} x {depth}: {:?}", s.model.results);
+        let names = s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+        let before = made(&mut s);
+        let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["bends"].clone();
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"bends": sent}}));
+        assert_eq!(s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap(), names, "{width} x {depth}");
+        assert_eq!(made(&mut s), before, "{width} x {depth}");
+    }
+    // A point the edit moved is its own pick: the left edge in place of the right one.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Part"}));
+    let skip = json!([[50, 30, 20], [50, 60, 10], [100, 30, 10]]);
+    let id = run(&mut s, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": [[50, 0, 0], [0, 30, 0]]}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    let skip = json!([[50, 30, 20], [50, 60, 10], [0, 30, 10]]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"skip": skip, "bends": [[50, 0, 0], [100, 30, 0]]}}));
+    let now = s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    assert!(now[0] == names[0] && now[1] != names[1], "{names:?} {now:?}");
 }

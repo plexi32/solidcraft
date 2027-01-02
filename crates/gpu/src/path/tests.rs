@@ -2516,17 +2516,34 @@ fn path_pipelines_compile_one_at_a_time() {
 
 #[test]
 fn viewport_path_backends_keep_windows_on_its_selected_backend() {
-    for backend in [wgpu::Backend::Dx12, wgpu::Backend::Gl, wgpu::Backend::Vulkan] {
-        let allowed = viewport_path_backends(backend, true);
+    for backend in [wgpu::Backend::Gl, wgpu::Backend::Vulkan] {
+        let allowed = viewport_path_backends(backend, wgpu::DeviceType::DiscreteGpu, true);
         assert_eq!(allowed, wgpu::Backends::from(backend));
         assert_eq!(allowed.contains(wgpu::Backends::VULKAN), backend == wgpu::Backend::Vulkan);
     }
+    for device_type in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::IntegratedGpu, wgpu::DeviceType::Cpu] {
+        let dx12 = viewport_path_backends(wgpu::Backend::Dx12, device_type, true);
+        assert_eq!(dx12, wgpu::Backends::DX12);
+        assert!(dx12.contains(wgpu::Backends::DX12));
+        assert!(!dx12.contains(wgpu::Backends::VULKAN));
+    }
+}
+
+#[test]
+fn dx12_dxc_path_allowed_requires_windows_hardware_dx12_and_dxc() {
+    assert!(dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, true, true));
+    assert!(dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::IntegratedGpu, true, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, true, false));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::Cpu, true, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, false, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, true, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Gl, wgpu::DeviceType::DiscreteGpu, true, true));
 }
 
 #[test]
 fn viewport_path_backends_preserve_other_platforms() {
     for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Gl, wgpu::Backend::Metal] {
-        assert_eq!(viewport_path_backends(backend, false), solidcraft_viewport_gpu::select::path_backends());
+        assert_eq!(viewport_path_backends(backend, wgpu::DeviceType::DiscreteGpu, false), solidcraft_viewport_gpu::select::path_backends());
     }
 }
 
@@ -9014,11 +9031,24 @@ fn error_scopes_cover_each_film_page_once_per_job() {
     assert!(paged.validated_pages.iter().all(|&validated| validated));
 
     let mut single = Task::new(executor.context.clone(), scene, image, options, CancelToken::default()).unwrap();
+    // A full first dispatch records the sample cost even on a busy adapter.
+    let pixels = single.request.width * single.request.height;
+    single.dispatch_budget = dispatch::Budget::starting_at(pixels, pixels);
     single.complete_sample().unwrap();
-    while single.sample < options.samples {
+    assert_eq!(single.sample, 1);
+    assert!(single.sample_cost.is_some());
+    assert_eq!(single.scoped_submissions, 1);
+    // Keep timing and tile feedback from preventing batches. The growth limit allows two
+    // samples in the first batch and only two remain for the next one.
+    for expected in [3, 5] {
+        single.sample_cost = Some(Duration::from_nanos(1));
+        single.dispatch_budget = dispatch::Budget::starting_at(pixels, pixels);
         single.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+        assert_eq!(single.sample, expected);
+        assert!(single.validated_batch);
+        assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
     }
-    assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
+    assert_eq!(single.sample, options.samples);
 }
 /// Divergent, fully covered benchmark scene and BVH diagnostics (all `#[ignore]`d, manual).
 mod room_bench {

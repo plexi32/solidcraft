@@ -21,6 +21,7 @@ use crate::{
 use egui::{Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 
@@ -252,7 +253,7 @@ fn member_outline(k: &EndPlate) -> [Option<&Value>; 2] {
 }
 
 /// The Mating Surface's holes: radius, slot centre to centre, top and bottom chamfers (mm). Its
-/// own Ø, else the end plate's.
+/// own ⌀, else the end plate's.
 fn mating_hole(params: &Value, vals: &Vals) -> (f64, f64, f64, f64) {
     let end = hole_size(params, false, vals).0;
     let get = |key: &str| crate::end_plate_geom::num(params.pointer(&format!("/mating/{key}")), vals).filter(|v| *v >= 0.0);
@@ -543,13 +544,19 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
     c.last = Some((k.params.clone(), k.face));
 }
 
+/// Whether [`step`] has a sketch edit to take back (`back`) or to do again.
+pub(crate) fn offers(k: &EndPlate, back: bool) -> bool {
+    let c = &k.canvas;
+    c.big.drag.is_none() && c.last.as_ref().is_some_and(|(p, f)| *p == k.params && *f == k.face) && !if back { &c.undo } else { &c.redo }.is_empty()
+}
+
 /// Undo (`back`) or Redo of the last sketch edit while the editor is open: false when there is
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
-    let c = &mut k.canvas;
-    if c.big.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if !offers(k, back) {
         return false;
     }
+    let c = &mut k.canvas;
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);
@@ -709,6 +716,11 @@ fn fmt(v: f64) -> String {
     format!("{}", (v * 10.0).round() / 10.0 + 0.0)
 }
 
+/// The text dimension `d`'s value box opens with: its size in the sketch's millimetres, rounded.
+fn box_text(d: Option<&Dim>) -> String {
+    fmt(d.map_or(0.0, |d| d.value.abs()))
+}
+
 /// `pts` with its first point again at the end: the outline drawn round.
 fn looped(mut pts: Vec<Pos2>) -> Vec<Pos2> {
     if let Some(&first) = pts.first() {
@@ -753,7 +765,7 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &To
     let text = match (text, d.key) {
         (Some(text), _) => text.to_string(),
         (_, "cor") => format!("{} × 45°", fmt(d.value)),
-        (_, "dia") => format!("Ø{}", fmt(d.value)),
+        (_, "dia") => format!("{DIAMETER_SIGN}{}", fmt(d.value)),
         _ => fmt(d.value.abs()),
     };
     let galley = painter.layout_no_wrap(text, FontId::monospace(t.font_small), ink);
@@ -984,7 +996,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
                 let d = before.iter().find(|d| d.key == key);
-                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), fmt(d.map_or(0.0, |d| d.value.abs())), false));
+                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), box_text(d), false));
             }
             Some(Hit::Hole(i)) => k.canvas.sel = Some(i),
             _ if k.canvas.hole_tool => {
@@ -1061,7 +1073,8 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
             k.canvas.big.edit = Some((key, hole, text, had_focus || field.has_focus()));
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
-            if !escape {
+            // The box shows the value rounded, so its own text back would change the value.
+            if !escape && text.trim() != box_text(Some(d)) {
                 let mut p = k.params.clone();
                 let applied =
                     app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
@@ -1154,8 +1167,9 @@ fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, can_apply: bool) {
     }
     set_shown_kind(k, to);
     // The ends move only once OK has applied the type as edited (`split_due`).
-    if let Some((ends, _)) = offer.filter(|_| split) {
-        let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
+    if let Some((ends, _)) = offer.filter(|_| split)
+        && let Some(feature) = crate::dialogs_end_plate::type_id(app, k)
+    {
         (k.canvas.split, k.canvas.split_ok) = (Some((feature, ends)), true);
     }
 }
@@ -1190,11 +1204,11 @@ pub(crate) fn split(app: &mut SolveApp, (feature, ends): (u64, Vec<u64>)) {
     }
 }
 
-/// `4 × Ø18`, or `4 × Ø18 · Slot c-c 20` for slots: the plate's holes, for the preview.
+/// `4 × ⌀18`, or `4 × ⌀18 · Slot c-c 20` for slots: the plate's holes, for the preview.
 fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
     let n = holes(&k.params, vals).len();
     let (r, slot) = hole_size(&k.params, k.face, vals);
-    let round = format!("{n} × Ø{}", fmt(2.0 * r));
+    let round = format!("{n} × {DIAMETER_SIGN}{}", fmt(2.0 * r));
     (n > 0).then(|| if slot > 0.0 { format!("{round} · {} {}", tr!("ui.end_plate.slot"), fmt(slot)) } else { round })
 }
 
@@ -1309,7 +1323,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, ca
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
     // Room on the window's left for the axis view, which goes there (`Layout::axis_left_of`),
     // unless the window would no longer fit: then the axis view takes its general place.
-    let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
+    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    let reserve = crate::viewport::navigator(app, ctx, view).extent() + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN {
         bounds.min.x += reserve;
     }

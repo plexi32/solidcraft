@@ -6,6 +6,8 @@
 //! then, in sorted order, the first face in the folders with outlines and the character, read from
 //! each file's character map alone and bounded by `MAX_FONT_FILES`. Its answers, "none has it"
 //! too, are kept for the process. [`answers`] runs it where it's called, or on a thread of its own.
+//! For Han in Chinese text, a face with characters only that Chinese writes goes before an earlier one
+//! without them, so a sentence isn't split between a Chinese and a Japanese font.
 //!
 //! The browser has no font folders. There, the web covers Arabic, Chinese, Japanese and Korean, a
 //! font each ([`WebFont`]): a character that lacks a font asks for its script's ([`web_fonts_wanted`]),
@@ -16,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{FaceTable, MAX_FONT_BYTES, face_names, face_tables, font_files, normalize};
+use super::{FaceNames, FaceTable, MAX_FONT_BYTES, face_names, face_tables, font_files, normalize};
 
 /// Installed fonts to try, in order: `(family name, known files)`. A family may come back in a
 /// later row, when another font is to be tried before that file.
@@ -131,6 +133,21 @@ pub const HANGUL: Candidates = &[
     ("AppleGothic", &["/System/Library/Fonts/Supplemental/AppleGothic.ttf"]),
     // Linux
     ("NanumGothic", &["/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/nanum/NanumGothic.ttf"]),
+    (
+        "Noto Sans CJK KR",
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKkr-Regular.otf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKkr-Bold.otf",
+        ],
+    ),
 ];
 
 /// Thai: without one it shows as empty boxes in the interface (#1902).
@@ -1006,18 +1023,37 @@ fn candidates(ch: char, han: Han) -> Candidates {
     }
 }
 
-/// The first of the list's known files, lying in the query's folders, with the character: the
-/// face of the family in the style asked for, or else the file's first.
+/// How near a face's style is to the one asked for, up to [`IN_STYLE`]: bold counts before italic.
+fn style_rank(face: &FaceNames, query: &Query) -> u32 {
+    2 * u32::from(face.bold == query.bold) + u32::from(face.italic == query.italic)
+}
+
+/// The [`style_rank`] of a face in the style asked for.
+const IN_STYLE: u32 = 3;
+
+/// The first of the list's families with a known file, lying in the query's folders, with the
+/// character: of the family's files, the face nearest the style asked for, the first of equals.
 fn known_face(query: &Query) -> Option<(PathBuf, u32)> {
     for (family, files) in candidates(query.ch, query.han) {
         let want = normalize(family);
+        let mut best: Option<(u32, (PathBuf, u32))> = None;
         for path in files.iter().filter_map(|file| located(&query.dirs, file)) {
             let faces = face_names(&path);
             let Some(face) = faces.iter().rev().max_by_key(|face| face.score(&want, query.bold, query.italic)) else { continue };
+            let rank = style_rank(face, query);
+            if best.as_ref().is_some_and(|(found, _)| *found >= rank) {
+                continue;
+            }
             let tables = face_tables(&path, b"cmap", MAX_CMAP);
             if tables.iter().any(|table| table.index == face.index && sets(table, query.ch)) {
-                return Some((path, face.index));
+                best = Some((rank, (path, face.index)));
+                if rank == IN_STYLE {
+                    break;
+                }
             }
+        }
+        if let Some((_, found)) = best {
+            return Some(found);
         }
     }
     None
@@ -1033,9 +1069,13 @@ fn located(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
     dirs.iter().map(|dir| dir.join(name)).find(|path| path.is_file())
 }
 
-/// The first face in the folders, in sorted order, with outlines and each query's character.
-fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> {
+/// The first face in the folders, in sorted order, with outlines and each query's character; one in
+/// the style asked for goes before an earlier one in another (`Sans-Bold.ttf` sorts before
+/// `Sans.ttf`), and when there is none the nearest in style answers. Before style goes the
+/// [`language_rank`].
+fn last_resort(dirs: &[PathBuf], left: Vec<&Query>) -> Vec<(Query, Answer)> {
     let mut out = Vec::with_capacity(left.len());
+    let mut left: Vec<(&Query, Option<((u32, u32), (PathBuf, u32))>)> = left.into_iter().map(|query| (query, None)).collect();
     for path in font_files(dirs) {
         if left.is_empty() {
             break;
@@ -1044,17 +1084,57 @@ fn last_resort(dirs: &[PathBuf], mut left: Vec<&Query>) -> Vec<(Query, Answer)> 
             continue;
         }
         for face in face_tables(&path, b"cmap", MAX_CMAP) {
-            left.retain(|query| {
-                let has = sets(&face, query.ch);
-                if has {
-                    out.push(((*query).clone(), Some((path.clone(), face.index))));
+            left.retain_mut(|(query, other)| {
+                if !sets(&face, query.ch) {
+                    return true;
                 }
-                !has
+                let style = face_names(&path).iter().find(|names| names.index == face.index).map_or(0, |names| style_rank(names, query));
+                let rank = (language_rank(&path, &face, query), style);
+                if rank == (IN_LANGUAGE, IN_STYLE) {
+                    out.push(((*query).clone(), Some((path.clone(), face.index))));
+                    return false;
+                }
+                if other.as_ref().is_none_or(|(found, _)| rank > *found) {
+                    *other = Some((rank, (path.clone(), face.index)));
+                }
+                true
             });
         }
     }
-    out.extend(left.into_iter().map(|query| (query.clone(), None)));
+    out.extend(left.into_iter().map(|(query, other)| (query.clone(), other.map(|(_, face)| face))));
     out
+}
+
+/// The best [`language_rank`].
+const IN_LANGUAGE: u32 = 2;
+
+/// How well a face suits the language of a Han character, up to [`IN_LANGUAGE`]. Japanese fonts
+/// have many of the characters of a Chinese sentence but not all, so for Chinese a face with
+/// characters that only its Chinese writes goes first, and GNU Unifont, a bitmap-style font with
+/// nearly every character, goes last. The same face then answers for each character of a text.
+/// Every face suits other text alike.
+fn language_rank(path: &Path, face: &FaceTable, query: &Query) -> u32 {
+    let probes = match query.han {
+        Han::SimplifiedChinese => "说这线边",
+        Han::TraditionalChinese => "說啟",
+        Han::Japanese | Han::Korean => return IN_LANGUAGE,
+    };
+    // Ideographs and a sentence's punctuation. Other signs of these blocks (〒) stay with the
+    // symbols beside them.
+    let in_a_sentence = matches!(
+        u32::from(query.ch),
+        0x2E80..=0x2FDF | 0x3001..=0x3002 | 0x3008..=0x3011 | 0x3014..=0x301B | 0x301D..=0x301F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF01..=0xFF65 | 0x20000..=0x3FFFF
+    );
+    if !in_a_sentence {
+        return IN_LANGUAGE;
+    }
+    if path.file_stem().is_some_and(|stem| normalize(&stem.to_string_lossy()).contains("unifont")) {
+        0
+    } else if probes.chars().all(|ch| sets(face, ch)) {
+        IN_LANGUAGE
+    } else {
+        1
+    }
 }
 
 /// A font whose glyphs stand in for characters rather than set them: the Last Resort font

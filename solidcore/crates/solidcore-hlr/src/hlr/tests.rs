@@ -521,6 +521,7 @@ impl Brep {
                 curve,
                 nurbs,
                 interval,
+                tolerance: 0.,
             });
         }
         let face_parts = faces
@@ -1106,7 +1107,7 @@ fn a_torus_seen_along_its_axis_has_both_equator_silhouettes() {
     let mut radii: Vec<f64> = s
         .rev_silhouette(Vec3::new(0., 0., -1.))
         .iter()
-        .map(|(c, _)| match c {
+        .map(|(c, ..)| match c {
             C3::Arc { r, .. } => r[0],
             _ => panic!("circles expected"),
         })
@@ -1139,7 +1140,7 @@ fn a_torus_seen_square_to_its_axis_has_its_tube_circles_exactly() {
     let mut circles: Vec<(f64, Vec3, f64)> = s
         .rev_silhouette(Vec3::new(0., 1., 0.))
         .iter()
-        .map(|(c, dev)| match c {
+        .map(|(c, dev, _)| match c {
             C3::Arc { o, r, .. } => (r[0], *o, *dev),
             _ => panic!("circles expected: {c:?}"),
         })
@@ -1301,7 +1302,7 @@ fn a_torus_seen_nearly_along_its_axis_keeps_its_silhouettes() {
     // Both the outer (radius about 1500) and the inner (about 500) silhouettes are there.
     let radii: Vec<f64> = curves
         .iter()
-        .flat_map(|(c, _)| {
+        .flat_map(|(c, ..)| {
             let [t0, t1] = c.domain();
             (0..=8).map(move |i| c.at(t0 + (t1 - t0) * i as f64 / 8.))
         })
@@ -1892,6 +1893,223 @@ fn a_torus_seen_face_on_is_drawn_at_both_equators() {
     // Both equators are silhouettes along the seams between the halves: one curve each.
     assert_eq!(d.stats.silhouettes, 2, "{:?}", d.stats);
     assert_eq!(d.stats.uncertain_uncovered, 0, "{:?}", d.stats);
+}
+
+/// `body` (one of [`turned`]) with its side on a torus stored as the spline a full revolve makes:
+/// ring radius `ring`, tube radius `tube`, the tube's centre at height `centre`, between the tube
+/// angles `low` and `top`. The body's two circles must lie at those angles.
+fn with_round_side(
+    mut body: Brep,
+    [ring, tube]: [f64; 2],
+    centre: f64,
+    [low, top]: [f64; 2],
+) -> Brep {
+    let shell = &mut body.shells[0];
+    shell.edges[2].curve = Curve::CircleArc {
+        frame: k::Frame {
+            origin: [ring, 0., centre],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 0., 1.],
+        },
+        radius: tube,
+        angle: [low, top],
+    };
+    // The meridian as one rational quadratic span, turned as four quarter turns.
+    let (mid, half) = (0.5 * (low + top), 0.5 * (top - low));
+    let meridian = [
+        (low, tube, 1.),
+        (mid, tube / det::cos(half), det::cos(half)),
+        (top, tube, 1.),
+    ];
+    let homogeneous = (0..9)
+        .map(|i| {
+            let turn = f64::from(i) * std::f64::consts::FRAC_PI_4;
+            let wi = if i % 2 == 0 {
+                1.
+            } else {
+                std::f64::consts::FRAC_1_SQRT_2
+            };
+            meridian
+                .iter()
+                .map(|&(s, r, wj)| {
+                    let (rho, w) = (ring + r * det::cos(s), wi * wj);
+                    [
+                        rho * det::cos(turn) * wj,
+                        rho * det::sin(turn) * wj,
+                        (centre + r * det::sin(s)) * w,
+                        w,
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    shell.faces[0].surface = Surface::RationalSpline {
+        u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        v_knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous,
+    };
+    body
+}
+
+/// A part turned about Z whose round side is a face of a torus stored as the spline a full revolve
+/// makes: ring radius `ring`, tube radius 9.6, the tube's centre 2.8 below the flat top. The side
+/// runs from the top down to a flat bottom 6 below it, or to the axis when `closed`. Its lowest and
+/// highest tube angles come with it.
+fn dome(ring: f64, closed: bool) -> (Brep, [f64; 2]) {
+    let tube = 9.6;
+    let out = |drop: f64| (tube * tube - drop * drop).sqrt();
+    // The tube meets the axis where its distance from it, ring - sqrt(tube^2 - drop^2), is 0.
+    let (drop, across) = if closed {
+        (out(ring), -ring)
+    } else {
+        (8.8, out(8.8))
+    };
+    let (top, low) = (det::atan2(-2.8, out(2.8)), det::atan2(-drop, across));
+    let height = drop - 2.8;
+    let body = turned(ring + across, ring + out(2.8), height);
+    let mut body = with_round_side(body, [ring, tube], drop, [low, top]);
+    if closed {
+        // The side ends in a point: no bottom edge and no bottom face.
+        let shell = &mut body.shells[0];
+        shell.vertices[0] = [0.; 3];
+        shell.faces.remove(1);
+        shell.faces[0].loops = vec![vec![uses(1, true), uses(0, false), uses(1, false)]];
+        shell.faces[1].loops = vec![vec![uses(0, true)]];
+        shell.edges.remove(0);
+        shell.edges[0].vertices = [1, 1];
+    }
+    (body, [low, top])
+}
+
+/// A torus face's outline is the part of the tube's circle inside the face, however small the ring
+/// (#38159). With the ring smaller than the tube, the circle crosses the axis and comes back
+/// 2 ring cos(s) inside itself. Seen from the front the outline is the side's own arc to the left
+/// and to the right: as tall as the part, 9.6 (top - low) long on each side, and as wide as the
+/// top edge, 2 (ring + sqrt(9.6^2 - 2.8^2)). The whole circle would be 19.2 tall.
+/// A side that runs down to the axis turns up again before it gets there: it is level all round the
+/// circle of radius `ring` at tube angle -90 degrees, an outline too, seen edge on as a level line,
+/// and its outline is 9.6 - 2.8 tall, down to that circle.
+#[test]
+fn a_torus_face_with_a_small_ring_draws_only_its_own_part_of_the_circle() {
+    let rings = [0., 0.001, 0.0174, 0.05, 0.1, 0.2, 0.5, 1., 5., 12.];
+    let open = rings.map(|ring| (ring, false));
+    // Down to the axis: only a tube that reaches it.
+    let closed = [0.001, 0.0174, 0.2, 0.5, 5.].map(|ring| (ring, true));
+    for (ring, closed) in open.into_iter().chain(closed) {
+        let (body, [low, top]) = dome(ring, closed);
+        let height = if closed { 9.6 - 2.8 } else { 6. };
+        let def = prepare(&body, &Options::default()).unwrap();
+        let kind = if ring == 0. { "sphere" } else { "torus" };
+        assert_eq!(
+            def.report.surfaces.get(kind),
+            Some(&1),
+            "ring {ring}: {:?}",
+            def.report
+        );
+        let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let d = hidden_lines(
+            &[def],
+            &[identity(0, [0.; 3])],
+            &view,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        assert!(d.unsupported.is_empty(), "ring {ring}: {:?}", d.unsupported);
+        let (mut lo, mut hi, mut length) = ([f64::MAX; 2], [f64::MIN; 2], 0.);
+        for g in silhouette_pieces(&d).iter().flat_map(|p| &p.geometry) {
+            let points: Vec<_> = (0..=64).map(|k| g.point_at(k as f64 / 64.)).collect();
+            for p in &points {
+                lo = [lo[0].min(p.x), lo[1].min(p.y)];
+                hi = [hi[0].max(p.x), hi[1].max(p.y)];
+            }
+            // A level line is that lowest circle, not the tube's.
+            if points.iter().any(|p| (p.y - points[0].y).abs() > 1e-9) {
+                length += points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+            }
+        }
+        // The outline may run on past an edge by the chords the edge is sampled in: under 1e-3.
+        let wide = 2. * (ring + (9.6f64 * 9.6 - 2.8 * 2.8).sqrt());
+        let long = 2. * 9.6 * (top - low);
+        assert!(
+            (hi[1] - lo[1] - height).abs() < 1e-3
+                && (hi[0] - lo[0] - wide).abs() < 1e-3
+                && (length - long).abs() < 5e-3,
+            "ring {ring}, closed {closed}: {} tall for {height}, {} wide for {wide}, {length} long for {long}",
+            hi[1] - lo[1],
+            hi[0] - lo[0],
+        );
+    }
+}
+
+/// A round side that runs a little past its own highest circle dips behind it: seen from the front
+/// that last piece of the outline is hidden, however shallow the dip. The ring is 6 and the tube
+/// 11.999, so the highest circle has radius 6 and lies 11.999 above the tube's centre. The side
+/// starts on a flat bottom 0.689 above the centre and ends on a flat floor of the given radius
+/// inside that circle. In front view, at a distance x < 6 from the axis, the ray to the viewer
+/// starts in the side and leaves it at the distance 12 - x, on the circle's other side: hidden.
+/// What is seen is the same for every dip:
+/// - the tube's circle on both sides from the bottom to its top, at tube angles from
+///   low = asin(0.689 / 11.999) = 0.0574531 to pi / 2 = 1.5707963: 2 x 11.999 x 1.5133433 =
+///   36.317212;
+/// - the highest circle, edge on: 2 x 6 = 12;
+/// - the bottom's edge, edge on: 2 (6 + sqrt(11.999^2 - 0.689^2)) = 2 x 17.979202 = 35.958404.
+///
+/// Together 84.275616. The floor's radius r puts the inner end asin((6 - r) / 11.999) past the top:
+/// - 4.7602: 0.103510 past it, 0.064 deep. Drawn, its two sides would add 2.484;
+/// - 5.6536: 0.028873 past it, 0.005 deep. They would add 0.693;
+/// - 2: 0.339866 past it, 0.686 deep, more than a tenth of the whole side.
+#[test]
+fn a_round_side_that_dips_past_its_highest_circle_hides_the_dip() {
+    let (ring, tube, foot) = (6., 11.999, 0.689);
+    let low = det::asin(foot / tube);
+    for floor in [4.7602, 5.6536, 2.] {
+        let past = det::asin((ring - floor) / tube);
+        let top = std::f64::consts::FRAC_PI_2 + past;
+        let body = turned(
+            ring + tube * det::cos(low),
+            floor,
+            tube * det::cos(past) - foot,
+        );
+        let body = with_round_side(body, [ring, tube], -foot, [low, top]);
+        let def = prepare(&body, &Options::default()).unwrap();
+        assert_eq!(
+            def.report.surfaces.get("torus"),
+            Some(&1),
+            "floor {floor}: {:?}",
+            def.report
+        );
+        let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let d = hidden_lines(
+            &[def],
+            &[identity(0, [0.; 3])],
+            &view,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        assert!(
+            d.unsupported.is_empty(),
+            "floor {floor}: {:?}",
+            d.unsupported
+        );
+        let drawn: f64 = d
+            .lines
+            .iter()
+            .flat_map(|l| &l.pieces)
+            .filter(|p| p.visibility != Visibility::Hidden && !p.covered)
+            .flat_map(|p| &p.geometry)
+            .map(|g| {
+                let points: Vec<_> = (0..=64).map(|k| g.point_at(k as f64 / 64.)).collect();
+                points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()
+            })
+            .sum();
+        // 64 chords are shorter than their arc of 1.513 by 1.513^2 / (24 x 64^2) of it: 0.0009.
+        assert!(
+            (drawn - 84.275_616).abs() < 5e-3,
+            "floor {floor}: {drawn} long for 84.275616"
+        );
+    }
 }
 
 #[test]
@@ -2608,6 +2826,85 @@ fn an_edge_leaving_a_left_out_faces_box_in_front_stays_visible() {
         states.iter().all(|(_, v)| *v == Visibility::Visible),
         "{states:?}"
     );
+}
+
+/// A spline straight but for its last digits is no circle: its distance from the centre of the one
+/// through its points is rounded by more than it bows, so measuring it there says nothing. Seen
+/// along itself, such an edge was drawn more than 1e12 mm long.
+#[test]
+fn a_spline_straight_to_rounding_is_drawn_where_it_is_from_any_side() {
+    let (long, wide) = (113.8727, 56.8705);
+    for bow in [1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4] {
+        let shape = Brep {
+            shells: vec![Shell {
+                vertices: vec![[0.; 3], [long, 0., 0.], [0.5 * long, wide, 0.]],
+                edges: vec![
+                    Edge {
+                        vertices: [0, 1],
+                        curve: Curve::Spline {
+                            knots: [[0.; 4], [1.; 4]].concat(),
+                            points: vec![
+                                [0.; 3],
+                                [long / 3., bow, 0.],
+                                [long * 2. / 3., bow, 0.],
+                                [long, 0., 0.],
+                            ],
+                        },
+                    },
+                    Edge {
+                        vertices: [1, 2],
+                        curve: Curve::Line {
+                            start: [long, 0., 0.],
+                            end: [0.5 * long, wide, 0.],
+                        },
+                    },
+                    Edge {
+                        vertices: [2, 0],
+                        curve: Curve::Line {
+                            start: [0.5 * long, wide, 0.],
+                            end: [0.; 3],
+                        },
+                    },
+                ],
+                faces: vec![Face {
+                    loops: vec![vec![uses(0, true), uses(1, true), uses(2, true)]],
+                    surface: Surface::Plane {
+                        origin: [0.; 3],
+                        u_axis: [1., 0., 0.],
+                        v_axis: [0., 1., 0.],
+                    },
+                    forward: true,
+                }],
+            }],
+        };
+        let options = Options::default();
+        for d in [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 0., -1.),
+            Vec3::new(2., 3., -5.),
+        ] {
+            let view = View::new(d, Vec3::new(0., 0.6, 0.8)).unwrap();
+            let defs = [prepare(&shape, &options).unwrap()];
+            let scene = [identity(0, [0.; 3])];
+            let d = hidden_lines(&defs, &scene, &view, &options, &never).unwrap();
+            // Every drawn end within `bow` of the straight line between the curve's ends.
+            let [a, b] = [Vec3::ZERO, Vec3::new(long, 0., 0.)].map(|p| view.screen(p));
+            let mut reached = [false; 2];
+            for g in edge_line(&d, 0, 0).pieces.iter().flat_map(|p| &p.geometry) {
+                for q in [g.point_at(0.), g.point_at(0.5), g.point_at(1.)] {
+                    let off = point_segment([q.x, q.y], a, b);
+                    assert!(off <= bow + 1e-12, "bow {bow}: {g:?} is {off} off");
+                    for (reached, [x, y]) in reached.iter_mut().zip([a, b]) {
+                        *reached |= det::hypot(q.x - x, q.y - y) <= bow + 1e-12;
+                    }
+                }
+            }
+            assert_eq!(
+                reached, [true; 2],
+                "bow {bow}: the edge is drawn end to end"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5754,6 +6051,8 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
+            behind: Vec::new(),
             samples: vec![(range[0], screen(range[0])), (range[1], screen(range[1]))],
             sags: vec![sag],
             splits: Vec::new(),
@@ -5905,6 +6204,7 @@ fn bounded_edge(curve: k::Curve, nurbs: Option<k::Curve>, interval: [f64; 2]) ->
         curve,
         nurbs,
         interval,
+        tolerance: 0.,
     }
 }
 
@@ -6969,6 +7269,8 @@ fn first_edge_track(def: &Prepared) -> Track<'_> {
         own: e.faces.clone(),
         bound: 0.,
         own_eps: 1e-6,
+        own_tol: 0.,
+        behind: Vec::new(),
         samples: Vec::new(),
         sags: Vec::new(),
         splits: Vec::new(),
@@ -7257,7 +7559,7 @@ fn a_ball_corner_is_its_labels_sphere_and_needs_its_form() {
 #[test]
 fn placement_grid_matches_linear_scan_on_many_body_scene() {
     // 81 small boxes on a 9x9 grid at two depths plus 1 large plate behind them (spanning all
-    // 10x10 = 100 grid cells > 64, exercising both `buckets` and `large` in `PlacementIndex`).
+    // 10x10 = 100 grid cells > 64, exercising both `buckets` and `large` in `ScreenGrid`).
     // Both solids are symmetric about the origin so `def.offset == Vec3::ZERO`.
     let unit = prepare(&cuboid([-3., -3., -2.], [3., 3., 2.]), &Options::default()).unwrap();
     let plate = prepare(
@@ -7289,11 +7591,23 @@ fn placement_grid_matches_linear_scan_on_many_body_scene() {
         for i in 0..12 {
             for j in 0..10 {
                 let p = Vec3::new(-95. + i as f64 * 17.5, -95. + j as f64 * 21.0, z);
-                let (mut t1, mut t2) = (0, 0);
-                let a =
-                    classify_point_counted(&ctx_indexed, 81, &[], ctx_indexed.eps_own, p, &mut t1);
-                let b =
-                    classify_point_counted(&ctx_linear, 81, &[], ctx_linear.eps_own, p, &mut t2);
+                let (mut t1, mut t2) = (RayTests::default(), RayTests::default());
+                let a = classify_point_counted(
+                    &ctx_indexed,
+                    81,
+                    &[],
+                    [ctx_indexed.eps_own, 0.],
+                    p,
+                    &mut t1,
+                );
+                let b = classify_point_counted(
+                    &ctx_linear,
+                    81,
+                    &[],
+                    [ctx_linear.eps_own, 0.],
+                    p,
+                    &mut t2,
+                );
                 assert_eq!(a, b, "mismatch at {p:?}");
             }
         }
@@ -7356,6 +7670,8 @@ fn a_crowded_cell_finds_what_testing_every_pair_finds() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
+                    behind: Vec::new(),
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
                         .map(|t| (t, view.screen(curve.at(t))))
@@ -7420,6 +7736,8 @@ fn chords_long_for_the_finer_grid_are_tested_as_before() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                own_tol: 0.,
+                behind: Vec::new(),
                 samples: vec![
                     (0., view.screen(curve.at(0.))),
                     (1., view.screen(curve.at(1.))),
@@ -7499,6 +7817,8 @@ fn curves_lying_on_each_other_are_split_as_one_curve_is() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
+                    behind: Vec::new(),
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
                         .map(|t| (t, view.screen(curve.at(t))))
@@ -7571,6 +7891,8 @@ fn the_pair_budget_counts_the_places_listed() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
+            behind: Vec::new(),
             samples: vec![
                 (0., view.screen(curve.at(0.))),
                 (1., view.screen(curve.at(1.))),
@@ -7757,6 +8079,8 @@ fn crossings_past_with_wide_and_collinear_splines_matches_brute_force() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
+                    behind: Vec::new(),
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
@@ -8134,7 +8458,7 @@ fn a_profile_leaving_its_meridian_by_more_than_the_rounding_is_not_turned_as_the
         assert!(off.meridian_angle().is_none(), "{z}");
         let sils = S3::Rev(Box::new(off)).rev_silhouette(Vec3::new(0., 1., 0.));
         assert_eq!(sils.len(), 2, "{z}");
-        for (c, _) in &sils {
+        for (c, ..) in &sils {
             let [t0, t1] = c.domain();
             let mut ends = [c.at(t0).x.abs(), c.at(t1).x.abs()];
             ends.sort_by(f64::total_cmp);
@@ -8409,6 +8733,8 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         own: Vec::new(),
         bound: 0.,
         own_eps: 1e-6,
+        own_tol: 0.,
+        behind: Vec::new(),
         samples: vec![(0., [15., 0.]), (20. * std::f64::consts::PI, [15., 0.])],
         sags: vec![0.],
         splits: Vec::new(),
@@ -8468,6 +8794,8 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
+            behind: Vec::new(),
             samples: Vec::new(),
             sags: Vec::new(),
             splits: Vec::new(),
@@ -9047,6 +9375,8 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                own_tol: 0.,
+                behind: Vec::new(),
                 samples: (0..=n)
                     .map(|k| (k as f64, view.screen(curve.at(k as f64))))
                     .collect(),
@@ -9062,4 +9392,723 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
     // Apart once, two long runs in: every crossing (about one per unit) cuts both.
     let apart = splits_of(&zigzag(Some(2 * 1024 + 7)));
     assert!(apart.iter().all(|&s| s + 10 >= n), "{apart:?}");
+}
+
+/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, in `steps`
+/// steps whose sides are each two flat triangles: 8 `steps` + 2 plane faces.
+fn faceted_strip(steps: usize, turns: f64, start: f64) -> Brep {
+    let ring = |k: usize| {
+        let t = k as f64 / steps as f64;
+        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
+        [(300., -50.), (300., 50.), (296., 50.), (296., -50.)]
+            .map(|(r, w)| [r * cos, r * sin, 50. + 2500. * t + w])
+    };
+    let vertices: Vec<[f64; 3]> = (0..=steps).flat_map(ring).collect();
+    let mut loops: Vec<Vec<usize>> =
+        vec![vec![3, 2, 1, 0], (0..4).map(|j| 4 * steps + j).collect()];
+    for k in 0..steps {
+        for j in 0..4 {
+            let (a, b) = (4 * k + j, 4 * k + (j + 1) % 4);
+            loops.extend([vec![a, b, b + 4], vec![a, b + 4, a + 4]]);
+        }
+    }
+    let mut edges = Vec::new();
+    let mut edge_of = std::collections::BTreeMap::new();
+    let faces = loops
+        .iter()
+        .map(|l| {
+            let uses = (0..l.len())
+                .map(|i| {
+                    let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                    let edge = *edge_of.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                        edges.push(Edge {
+                            vertices: [a as u32, b as u32],
+                            curve: Curve::Line {
+                                start: vertices[a],
+                                end: vertices[b],
+                            },
+                        });
+                        (edges.len() - 1, a)
+                    });
+                    EdgeUse {
+                        edge: edge.0 as u32,
+                        forward: edge.1 == a,
+                    }
+                })
+                .collect();
+            let [o, u, v] = [l[0], l[1], l[2]].map(|i| vertices[i]);
+            Face {
+                loops: vec![uses],
+                surface: Surface::Plane {
+                    origin: o,
+                    u_axis: [u[0] - o[0], u[1] - o[1], u[2] - o[2]],
+                    v_axis: [v[0] - o[0], v[1] - o[1], v[2] - o[2]],
+                },
+                forward: true,
+            }
+        })
+        .collect();
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces,
+        }],
+    }
+}
+
+/// A visibility ray meets a few faces of a body however many it has. Two strips wound round a
+/// column as a double helix, each side in flat triangles, are drawn with twice and four times
+/// the facets: the rays grow with the facets, the faces each is tested against do not (13 to 43
+/// here). Before the faces had a grid a ray was tested against every face of a body it reached.
+/// Seen from the top, along the strips' sides, many points are left uncertain and are told
+/// inside their body or outside it by rays of their own.
+#[test]
+fn a_visibility_ray_does_not_test_every_face_of_a_faceted_body() {
+    let views = [
+        View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(1., 1., -1.), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap(),
+    ];
+    for view in &views {
+        for steps in [25usize, 50, 100] {
+            let defs = [0., std::f64::consts::PI].map(|start| {
+                prepare(&faceted_strip(steps, 1.5, start), &Options::default()).unwrap()
+            });
+            let scene = [identity(0, [0.; 3]), identity(1, [0.; 3])];
+            let d = hidden_lines(&defs, &scene, view, &Options::default(), &never).unwrap();
+            assert!(d.unsupported.is_empty());
+            let faces = 2 * (8 * steps + 2);
+            let per_ray = d.stats.face_box_tests as f64 / d.stats.rays as f64;
+            assert!(
+                per_ray < 50.,
+                "{per_ray} of {faces} faces a ray: {:?}",
+                d.stats
+            );
+        }
+    }
+}
+
+/// A placement is accepted with a rotation up to 1e-9 from one, and the exact tests see a point
+/// that much, times its distance from the body's origin, from where the scene does. That is more
+/// than the box of a face a thousand times smaller than that distance is grown. The grid over a
+/// body's faces is asked where the exact tests look, so a ray at the side of such a face, there
+/// also the side of a cell, meets the faces a scan of every face finds. Nothing is gridded before
+/// a ray asks.
+#[test]
+fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tolerance() {
+    // Squares of 0.1 on a board of 2400: one at each corner, and six on the left side of each
+    // inner column of the grid's 6 by 6 cells, 4e-7 inside it.
+    let size = 0.1;
+    let mut corners = Vec::new();
+    for x in [-1200., 1200. - size] {
+        corners.extend([-1200., 1200. - size].map(|y| [x, y]));
+    }
+    let sides = [1, 2, 3, 4, 5].map(|k| -1200. + 400. * k as f64 + 4e-7);
+    let rows = [-1100., -700., -300., 300., 700., 1100.];
+    for x in sides {
+        corners.extend(rows.map(|y| [x, y]));
+    }
+    let shells = corners
+        .iter()
+        .map(|&[x, y]| {
+            let vertices = vec![
+                [x, y, 0.],
+                [x + size, y, 0.],
+                [x + size, y + size, 0.],
+                [x, y + size, 0.],
+            ];
+            let edges = (0..4usize)
+                .map(|a| Edge {
+                    vertices: [a as u32, ((a + 1) % 4) as u32],
+                    curve: Curve::Line {
+                        start: vertices[a],
+                        end: vertices[(a + 1) % 4],
+                    },
+                })
+                .collect();
+            let face = Face {
+                loops: vec![(0..4)
+                    .map(|edge| EdgeUse {
+                        edge,
+                        forward: true,
+                    })
+                    .collect()],
+                surface: Surface::Plane {
+                    origin: [x, y, 0.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                },
+                forward: true,
+            };
+            Shell {
+                vertices,
+                edges,
+                faces: vec![face],
+            }
+        })
+        .collect();
+    let defs = [prepare(&Brep { shells }, &Options::default()).unwrap()];
+    assert_eq!(defs[0].offset, Vec3::ZERO);
+    let e = 4.9e-10;
+    let turned = Placement {
+        body: 0,
+        rotation: [
+            Vec3::new(1., e, 0.),
+            Vec3::new(e, 1., 0.),
+            Vec3::new(0., 0., 1.),
+        ],
+        translation: Vec3::ZERO,
+    };
+    let scene = [turned];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let opts = Options::default();
+    let gridded = context(&defs, &scene, &view, &opts, &never).unwrap();
+    let scanned = context(&defs, &scene, &view, &opts, &never).unwrap();
+    assert!(gridded.face_grids.iter().all(|g| g.get().is_none()));
+    for g in &scanned.face_grids {
+        assert!(g.set(FaceGrid { seen: None }).is_ok());
+    }
+    let (mut met, mut all) = (RayTests::default(), RayTests::default());
+    let (mut hidden, mut visible) = (0, 0);
+    for x in sides {
+        for y in rows {
+            for step in -20..=20 {
+                let p = Vec3::new(x + 1e-7 * step as f64, y + 0.5 * size, -50.);
+                let a =
+                    classify_point_counted(&gridded, 0, &[], [gridded.eps_own, 0.], p, &mut met);
+                let b =
+                    classify_point_counted(&scanned, 0, &[], [scanned.eps_own, 0.], p, &mut all);
+                assert_eq!(a, b, "at {p:?}");
+                hidden += usize::from(b == Visibility::Hidden);
+                visible += usize::from(b == Visibility::Visible);
+            }
+        }
+    }
+    assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
+    assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
+}
+
+/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, smooth: each of
+/// its four sides one cubic spline face on `n` control points along it, ruled across.
+fn smooth_strip(n: usize, turns: f64, start: f64) -> Brep {
+    let pt = |k: usize, j: usize| {
+        let t = k as f64 / (n - 1) as f64;
+        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
+        let (r, w) = [(300., -50.), (300., 50.), (296., 50.), (296., -50.)][j];
+        [r * cos, r * sin, 50. + 2500. * t + w]
+    };
+    let mut knots = vec![0.; 4];
+    knots.extend((1..n - 3).map(|i| i as f64));
+    knots.extend([(n - 3) as f64; 4]);
+    let vertices: Vec<[f64; 3]> = [0, n - 1]
+        .iter()
+        .flat_map(|&k| (0..4).map(move |j| pt(k, j)))
+        .collect();
+    let line = |a: usize, b: usize| Edge {
+        vertices: [a as u32, b as u32],
+        curve: Curve::Line {
+            start: vertices[a],
+            end: vertices[b],
+        },
+    };
+    let mut edges: Vec<Edge> = (0..4).map(|j| line(j, (j + 1) % 4)).collect();
+    edges.extend((0..4).map(|j| line(4 + j, 4 + (j + 1) % 4)));
+    edges.extend((0..4).map(|j| Edge {
+        vertices: [j as u32, 4 + j as u32],
+        curve: Curve::Spline {
+            knots: knots.clone(),
+            points: (0..n).map(|k| pt(k, j)).collect(),
+        },
+    }));
+    let u = |edge: usize, forward: bool| EdgeUse {
+        edge: edge as u32,
+        forward,
+    };
+    let plane = |a: usize, b: usize, c: usize| {
+        let (o, p, q) = (vertices[a], vertices[b], vertices[c]);
+        Surface::Plane {
+            origin: o,
+            u_axis: [p[0] - o[0], p[1] - o[1], p[2] - o[2]],
+            v_axis: [q[0] - o[0], q[1] - o[1], q[2] - o[2]],
+        }
+    };
+    let mut faces = vec![
+        Face {
+            loops: vec![(0..4).rev().map(|j| u(j, false)).collect()],
+            surface: plane(3, 2, 1),
+            forward: true,
+        },
+        Face {
+            loops: vec![(0..4).map(|j| u(4 + j, true)).collect()],
+            surface: plane(4, 5, 6),
+            forward: true,
+        },
+    ];
+    for j in 0..4 {
+        let m = (j + 1) % 4;
+        faces.push(Face {
+            loops: vec![vec![
+                u(j, true),
+                u(8 + m, true),
+                u(4 + j, false),
+                u(8 + j, false),
+            ]],
+            surface: Surface::Spline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: knots.clone(),
+                points: [j, m]
+                    .iter()
+                    .map(|&c| (0..n).map(|k| pt(k, c)).collect())
+                    .collect(),
+            },
+            forward: true,
+        });
+    }
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces,
+        }],
+    }
+}
+
+/// A ray looks for a crossing of a spline face only in the cells of its sample grid that the face
+/// may cross it in, and finds what a search of every cell finds. On a strip wound round a column
+/// a ray is left with a few of a side's 4096 cells, more where the side is seen edge-on. Before
+/// the cells had bounds every ray looked at all of them, and searched in those near it.
+#[test]
+fn a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds() {
+    let mut surfaces: Vec<Surface> = smooth_strip(24, 1.5, 0.3).shells[0].faces[2..]
+        .iter()
+        .map(|f| f.surface.clone())
+        .collect();
+    // A rational patch with a crease along it, where its slope jumps inside a cell; and the same
+    // patch far from the origin, where a coordinate rounds a hundred thousand times coarser.
+    let height = [[0., 9., -4., 2.], [6., -8., 5., 0.], [-3., 7., 8., -6.]];
+    surfaces.extend([0., 1e6].map(|x| {
+        Surface::RationalSpline {
+            u_knots: vec![0., 0., 0.37, 1., 1.],
+            v_knots: vec![0., 0., 0., 0.53, 1., 1., 1.],
+            homogeneous: (0..3)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| {
+                            let w = 1. + 0.8 * ((i + 2 * j) % 3) as f64;
+                            [
+                                (x + 40. * i as f64) * w,
+                                30. * j as f64 * w,
+                                height[i][j] * w,
+                                w,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }));
+    let directions = [
+        Vec3::new(0., 1., 0.),
+        Vec3::new(1., 1., -1.),
+        Vec3::new(0., 0., -1.),
+        Vec3::new(0.3, -0.2, 0.9),
+        Vec3::new(1., 0.02, 0.01),
+    ];
+    let (mut found, mut near, mut rays) = (0, 0, 0);
+    for surface in &surfaces {
+        let domain = surface.bounds();
+        let face = body::Face {
+            surface: surface.label(),
+            nurbs: None,
+            domain,
+            loops: Vec::new(),
+            bound: 0.,
+        };
+        let S3::Nurbs(n) = S3::of_face(&face).unwrap() else {
+            panic!("a spline face");
+        };
+        let all: Vec<_> = (0..n.g * n.g).map(|k| (k % n.g, k / n.g)).collect();
+        for d in directions.map(|d| d.normalized().unwrap()) {
+            for k in 0..40 {
+                // Through a point of the face, on it, just beside it, and well beside it.
+                let at = |x: usize| ((k * x) % 41) as f64 / 40.;
+                let [u, v] = [0, 1].map(|c| {
+                    let [lo, hi] = domain[c];
+                    lo + (hi - lo) * at([17, 23][c])
+                });
+                let side = d.any_perp() * [0., 1e-9, 1e-3, 5.][k % 4];
+                let p = S3::Nurbs(n.clone()).point([u, v]) + side - d * 4000.;
+                let (mut hits, mut every) = (Vec::new(), Vec::new());
+                S3::Nurbs(n.clone()).ray(p, d, [0., 8000.], &mut hits);
+                n.ray_in(&all, p, d, [0., 8000.], &mut every);
+                let bits = |h: &[Hit]| -> Vec<_> {
+                    h.iter()
+                        .map(|h| (h.lam.to_bits(), h.uv.map(f64::to_bits), h.grazing))
+                        .collect()
+                };
+                assert_eq!(bits(&hits), bits(&every), "{d:?} through {u}, {v}");
+                let ep = d.any_perp();
+                near += n.cells_near(p, [ep, d.cross(ep)], 1e-6).len();
+                found += every.len();
+                rays += 1;
+            }
+        }
+    }
+    assert!(found > rays / 2, "{found} hits of {rays} rays");
+    assert!(near < 50 * rays, "{near} cells for {rays} rays");
+}
+
+/// A cell whose corners' hull has a side too short to square is kept while the ray is within its
+/// reach. The side's length came out 0, and the reach with it, so the cell was dropped.
+#[test]
+fn a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach() {
+    let up = 6.25e-172;
+    let cell = [[1.4e-4, 0.], [9.2e-4, 0.], [9.2e-4, up], [1.4e-4, up]];
+    let turned = cell.map(|[x, y]| [y, -x]);
+    for pts in [cell, turned] {
+        assert!(!surface::apart(pts, 1e-3), "{pts:?} is within 1e-3");
+        assert!(surface::apart(pts, 1e-4), "{pts:?} is farther than 1e-4");
+    }
+    // A hull that is one point.
+    assert!(!surface::apart([[3., 4.]; 4], 5.1));
+    assert!(surface::apart([[3., 4.]; 4], 4.9));
+}
+
+#[test]
+fn a_face_prepared_alone_has_the_silhouettes_the_whole_body_gives_it() {
+    // Faces 0 and 1 are the halves of a sphere, 2 and 3 those of a torus, 4 to 6 a cone's side
+    // and caps, 7 a free-form patch.
+    let parts = [
+        sphere(2.),
+        torus(20., 5.),
+        turned(1., 2., 3.),
+        twisted_patch(),
+    ];
+    let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+    let (body, _) = Brep { shells }.body();
+    let o = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let views = [
+        View::new(Vec3::new(1., 0.3, -0.05), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(0.3, -0.5, -1.), Vec3::new(0., 1., 0.)).unwrap(),
+    ];
+    // As text: a float's Debug text is exact.
+    let traced = |def: &Prepared, face: usize| -> Vec<String> {
+        views
+            .iter()
+            .flat_map(|v| silhouettes(def, &identity(0, [0.; 3]), v, &o).unwrap())
+            .filter(|s| s.face == face)
+            .map(|s| format!("{s:?}"))
+            .collect()
+    };
+    let whole = super::prepare(&body, &o).unwrap();
+    assert_eq!(whole.faces.len(), 8);
+    assert!(whole.report.unsupported_trims.is_empty());
+    for face in [0, 2, 4, 7] {
+        assert!(!traced(&whole, face).is_empty(), "face {face} has none");
+    }
+    let mut prior: Option<Prepared> = None;
+    let mut asked = [false; 8];
+    for face in 0..8 {
+        let on_its_surface = |f: usize| f == face || (f < 4 && f / 2 == face / 2);
+        let alone = prepare_face(&body, face, None, &o).unwrap();
+        let next = prepare_face(&body, face, prior.as_ref(), &o).unwrap();
+        // A boundary sampled before is shared.
+        for (f, (now, then)) in next
+            .faces
+            .iter()
+            .zip(prior.iter().flat_map(|p| &p.faces))
+            .enumerate()
+        {
+            assert!(!asked[f] || Arc::ptr_eq(&now.trim, &then.trim), "{f}");
+        }
+        for (f, a) in asked.iter_mut().enumerate() {
+            *a |= on_its_surface(f);
+            assert_eq!(alone.prepared_face(f), on_its_surface(f), "{f} for {face}");
+            assert_eq!(next.prepared_face(f), *a, "{f} after {face}");
+        }
+        for def in [&alone, &next] {
+            assert_eq!(traced(def, face), traced(&whole, face), "face {face}");
+            assert!(def.report.unsupported_trims.is_empty());
+            assert_eq!(
+                def.report.max_trim_chord.to_bits(),
+                whole.report.max_trim_chord.to_bits()
+            );
+            assert_eq!((def.lo, def.hi), (whole.lo, whole.hi));
+            for (f, w) in def.faces.iter().zip(&whole.faces) {
+                assert_eq!((f.lo, f.hi), (w.lo, w.hi));
+                assert_eq!((f.trim.lo, f.trim.hi), (w.trim.lo, w.trim.hi));
+                assert_eq!(f.trim.chord_error.to_bits(), w.trim.chord_error.to_bits());
+            }
+        }
+        prior = Some(next);
+    }
+    assert!(matches!(
+        prepare_face(&body, 8, None, &o),
+        Err(HlrError::Invalid("face"))
+    ));
+}
+
+#[test]
+fn a_faces_silhouettes_are_traced_without_the_other_faces() {
+    // Faces 0 and 1 are the halves of a sphere, 2 and 3 those of a torus, 4 to 6 a cone's side
+    // and caps, 7 a free-form patch.
+    let parts = [
+        sphere(2.),
+        torus(20., 5.),
+        turned(1., 2., 3.),
+        twisted_patch(),
+    ];
+    let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+    let (body, _) = Brep { shells }.body();
+    let o = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let def = super::prepare(&body, &o).unwrap();
+    let (there, view) = (
+        identity(0, [0.; 3]),
+        View::new(Vec3::new(1., 0.3, -0.05), Vec3::new(0., 0., 1.)).unwrap(),
+    );
+    let all = silhouettes(&def, &there, &view, &o).unwrap();
+    let mut most = 0;
+    for face in 0..8 {
+        // The two halves share the silhouettes, which name the first of them.
+        let named = if face < 4 { face / 2 * 2 } else { face };
+        let its: Vec<_> = all.iter().filter(|s| s.face == named).collect();
+        let o = Options {
+            max_tracks: its.len(),
+            ..o
+        };
+        let alone = face_silhouettes_on(&def, face, &there, &view, &o, &Serial).unwrap();
+        // As text: a float's Debug text is exact.
+        assert_eq!(format!("{alone:?}"), format!("{its:?}"), "face {face}");
+        if !its.is_empty() {
+            assert!(matches!(
+                silhouettes(&def, &there, &view, &o),
+                Err(HlrError::Budget("curve"))
+            ));
+        }
+        most = most.max(its.len());
+    }
+    assert!(most > 0 && most < all.len());
+    assert!(face_silhouettes_on(&def, 8, &there, &view, &o, &Serial)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
+    let body_of = |parts: &[Brep]| {
+        let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+        Brep { shells }.body().0
+    };
+    let o = Options::default();
+    let body = body_of(&[torus(20., 3.), torus(20., 5.)]);
+    let whole = super::prepare(&body, &o).unwrap();
+    // The same faces elsewhere, and other faces around the same place.
+    let there = super::prepare(&body.moved([1., 0., 0.]).unwrap(), &o).unwrap();
+    let ring = super::prepare(&body_of(&[torus(20., 5.)]), &o).unwrap();
+    assert!(there.faces.len() == whole.faces.len() && there.offset != whole.offset);
+    assert!(ring.faces.len() != whole.faces.len() && ring.offset == whole.offset);
+    for other in [&there, &ring] {
+        let alone = prepare_face(&body, 0, Some(other), &o).unwrap();
+        for (f, face) in alone.faces.iter().enumerate() {
+            assert_eq!(alone.prepared_face(f), f < 2, "{f}");
+            assert!(other
+                .faces
+                .iter()
+                .all(|p| !Arc::ptr_eq(&face.trim, &p.trim)));
+            let t = &whole.faces[f].trim;
+            assert_eq!((face.trim.lo, face.trim.hi), (t.lo, t.hi), "{f}");
+        }
+    }
+}
+
+/// The chart of a whole tube starts and ends at one point, its outer equator. A point just short of
+/// the end is as near the first sample as the last one: its parameters are found all the same,
+/// from nothing and from either end.
+#[test]
+fn a_point_beside_the_start_of_a_whole_tube_has_its_own_parameters() {
+    let tau = std::f64::consts::TAU;
+    let torus = Analytic::Torus {
+        c: Vec3::new(0., 0., 41.327),
+        a: Vec3::new(0., 0., 1.),
+        major: 7.313,
+        minor: 1.711,
+    };
+    let s = S3::from_analytic(&torus, [0., tau], Vec3::ZERO).unwrap();
+    for angle in [1e-9, 1e-6, 1e-3, 0.01, 0.03, 0.083, 0.2] {
+        for v in [angle, tau - angle] {
+            let p = s.point([1.37, v]);
+            for hint in [None, Some([1.37, 0.]), Some([1.37, tau])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let off = s.point(uv).dist(p);
+                assert!(off < 1e-12, "{v} from {hint:?}: {uv:?}, {off} away");
+            }
+        }
+    }
+}
+
+/// A closed profile can have a corner where it starts and ends. A point off the ring beyond that
+/// corner is nearest to the corner itself, from nothing and from either end.
+#[test]
+fn a_point_beyond_the_corner_a_closed_profile_starts_at_is_nearest_to_it() {
+    let at = |r: f64, h: f64| Vec3::new(r, 0., h);
+    let corner = at(8.4537, 0.);
+    let profile = vec![corner, at(11.2791, -2.0841), at(11.6143, 2.9179), corner];
+    let (origin, up) = (Vec3::ZERO, Vec3::new(0., 0., 1.));
+    let turn = [0., std::f64::consts::TAU];
+    let ring = surface::Rev::new(origin, up, None, C3::Polyline(profile), turn).unwrap();
+    let s = S3::Rev(Box::new(ring));
+    let [first, last] = s.domain()[1];
+    for off in [1e-6, 1e-4, 1e-2, 0.26] {
+        for lean in [-0.37, 0., 0.37] {
+            let p = corner + at(-off, lean * off);
+            for hint in [None, Some([0., first]), Some([0., last])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let miss = s.point(uv).dist(corner);
+                assert!(
+                    miss < 1e-12,
+                    "{off} {lean} from {hint:?}: {uv:?}, {miss} away"
+                );
+            }
+        }
+    }
+}
+
+/// The sheet a polynomial of degree 3 or less each way gives over `u` and `v`, as a face alone.
+fn cubic_sheet(at: impl Fn(f64, f64) -> [f64; 3], u: [f64; 2], v: [f64; 2]) -> Brep {
+    // The control points of the cubic through its values at 0, 1/3, 2/3 and 1.
+    let control = |[a, b, c, d]: [[f64; 3]; 4]| -> Vec<[f64; 3]> {
+        let mix = |w: [f64; 4]| {
+            std::array::from_fn(|k| w[0] * a[k] + w[1] * b[k] + w[2] * c[k] + w[3] * d[k])
+        };
+        let (near, far) = ([-5. / 6., 3., -1.5, 1. / 3.], [1. / 3., -1.5, 3., -5. / 6.]);
+        vec![a, mix(near), mix(far), d]
+    };
+    let third = |[lo, hi]: [f64; 2], i: usize| lo + (hi - lo) * i as f64 / 3.;
+    let rows: Vec<Vec<[f64; 3]>> = (0..4)
+        .map(|i| control(std::array::from_fn(|j| at(third(u, i), third(v, j)))))
+        .collect();
+    let columns: Vec<Vec<[f64; 3]>> = (0..4)
+        .map(|j| control(std::array::from_fn(|i| rows[i][j])))
+        .collect();
+    let points: Vec<Vec<[f64; 3]>> = (0..4)
+        .map(|i| (0..4).map(|j| columns[j][i]).collect())
+        .collect();
+    let knots = || [[0.; 4], [1.; 4]].concat();
+    let row = |i: usize| points[i].clone();
+    let column = |j: usize| points.iter().map(|r| r[j]).collect::<Vec<_>>();
+    let edge = |vertices, points| Edge {
+        vertices,
+        curve: Curve::Spline {
+            knots: knots(),
+            points,
+        },
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices: vec![points[0][0], points[3][0], points[3][3], points[0][3]],
+            edges: vec![
+                edge([0, 1], column(0)),
+                edge([1, 2], row(3)),
+                edge([3, 2], column(3)),
+                edge([0, 3], row(0)),
+            ],
+            faces: vec![Face {
+                loops: vec![vec![
+                    uses(0, true),
+                    uses(1, true),
+                    uses(2, false),
+                    uses(3, false),
+                ]],
+                surface: Surface::Spline {
+                    u_knots: knots(),
+                    v_knots: knots(),
+                    points,
+                },
+                forward: true,
+            }],
+        }],
+    }
+}
+
+/// The outlines traced on `sheet` seen up along z, each with the parts behind its cusps found for
+/// a margin of `own_eps`.
+fn traced_from_below(sheet: &Brep, own_eps: f64) -> Vec<(silhouette::Sil, Vec<[f64; 2]>)> {
+    let options = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let def = prepare(sheet, &options).unwrap();
+    let face = &def.faces[0];
+    let mut outlines = Vec::new();
+    let up = Vec3::new(0., 0., 1.);
+    let parts = [(&face.surface, &*face.trim)];
+    silhouette::silhouettes(&parts, face.analytic, up, &mut outlines, &|| false);
+    let behind = |s: silhouette::Sil| {
+        let parts = behind_cusps(&s, &[face], up, own_eps);
+        (s, parts)
+    };
+    outlines.into_iter().map(behind).collect()
+}
+
+/// The sheet (u, v^3 + u v, v) seen up along z has its outline at u = -3 v^2, with a cusp at v = 0,
+/// and the sight line through the outline's point at v meets the sheet again at -2 v. Where the
+/// sheet ends at v = -e, only the outline up to v = e / 2 is behind it, however wide the margin.
+#[test]
+fn an_outline_past_its_cusp_is_behind_its_sheet_only_as_far_as_that_reaches() {
+    for end in [0.013, 0.027, 0.057, 0.171] {
+        let sheet = cubic_sheet(
+            |u, v| [u, v * v * v + u * v, v],
+            [-0.47, 0.53],
+            [-end, 0.37],
+        );
+        let traced = traced_from_below(&sheet, 0.7);
+        let [(outline, behind)] = traced.as_slice() else {
+            panic!("{} outlines", traced.len());
+        };
+        let ([cusp], [part]) = (outline.cusps.as_slice(), behind.as_slice()) else {
+            panic!("{end}: cusps {:?}, behind {behind:?}", outline.cusps);
+        };
+        // The sheet's height is v, and across the view y is 0 in the cusp only.
+        let from = outline.curve.at(*cusp);
+        let v = |t: f64| outline.curve.at(t).z - from.z;
+        let at = |t: f64| outline.curve.at(t) - from;
+        let end_of = |t: f64| (at(t).y + 2. * det::powi(v(t), 3)).abs();
+        let [first, last] = outline.curve.domain();
+        assert!(
+            end_of(first).max(end_of(last)) < 1e-6,
+            "{end}: not in the cusp"
+        );
+        let furthest = v(part[0]).max(v(part[1]));
+        assert!(v(part[0]).min(v(part[1])) > -1e-6, "{end}: {part:?}");
+        assert!(
+            furthest <= 0.5 * end && furthest > 0.5 * end - 5e-3,
+            "{end}: behind up to {furthest}"
+        );
+    }
+}
+
+/// The sheet (u^2 + v^2, w u, u + v) seen up along z has its outline at v = 0, a parabola that turns
+/// back sharply on screen, but smoothly. Each sight line through it meets the sheet there alone.
+#[test]
+fn an_outline_that_turns_back_smoothly_has_no_cusp() {
+    for w in [1e-3, 3e-3, 1e-2, 0.1] {
+        let sheet = cubic_sheet(
+            |u, v| [u * u + v * v, w * u, u + v],
+            [-0.97, 0.041],
+            [-1.03, 0.91],
+        );
+        let traced = traced_from_below(&sheet, 0.01);
+        assert_eq!(traced.len(), 1, "{w}");
+        for (outline, behind) in traced {
+            assert!(outline.cusps.is_empty(), "{w}: {:?}", outline.cusps);
+            assert!(behind.is_empty(), "{w}: {behind:?}");
+        }
+    }
 }

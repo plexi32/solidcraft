@@ -153,14 +153,14 @@ pub(crate) fn circle(r: f64, err: f64, reach: f64) -> Result<bool, EvalError> {
 /// A homogeneous point with certified bounds on the rounding of its coordinates (`ex` on each
 /// of x, y, z; `ew` on w).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Hom {
-    h: [f64; 4],
-    ex: f64,
-    ew: f64,
+pub(super) struct Hom {
+    pub(super) h: [f64; 4],
+    pub(super) ex: f64,
+    pub(super) ew: f64,
 }
 
 impl Hom {
-    fn exact(h: [f64; 4]) -> Hom {
+    pub(super) fn exact(h: [f64; 4]) -> Hom {
         Hom {
             h,
             ex: 0.0,
@@ -170,7 +170,7 @@ impl Hom {
 
     /// The Euclidean point and a certified bound on its error; refused when the weight is not
     /// certified non-zero or a coordinate is not finite.
-    fn euclid(self) -> Result<(Vec3, f64), EvalError> {
+    pub(super) fn euclid(self) -> Result<(Vec3, f64), EvalError> {
         let [x, y, z, w] = self.h;
         if !self.h.iter().all(|c| c.is_finite()) {
             return Err(refused("a control point is not finite"));
@@ -195,7 +195,7 @@ impl Hom {
 
 /// Why de Boor's algorithm has no point.
 #[derive(Clone, Copy)]
-enum Off {
+pub(super) enum Off {
     /// The parameter is off the knot range.
     Range,
     /// The knots have an empty span where one is needed, or the data do not fit them.
@@ -641,7 +641,7 @@ fn iso_line(
 /// `sqrt(‖M‖₁ ‖M‖∞)` of a row-major affine map's linear part (a bound on its spectral norm, 1
 /// for a rotation), rounded up, and a lower bound on its smallest singular value
 /// (`|det| / ‖M‖₂²`, the product of the singular values over the largest's square).
-fn norms(m: &[[f64; 4]; 3]) -> (f64, f64) {
+pub(super) fn norms(m: &[[f64; 4]; 3]) -> (f64, f64) {
     let at = |r: usize, c: usize| m.get(r).and_then(|row| row.get(c)).copied().unwrap_or(0.0);
     let one = (0..3)
         .map(|c| (0..3).map(|r| at(r, c).abs()).sum::<f64>())
@@ -1099,9 +1099,37 @@ fn derive(p: usize, knots: &[f64], pts: &[Hom]) -> Option<(Vec<Hom>, Vec<f64>)> 
     Some((out, inner))
 }
 
+/// The control points a B-spline of degree `p` on `knots` over `n` points is read from at `t`,
+/// as the first one's index and their count, the knots they stand on, and `t` on the knot range:
+/// the `p + 1` points of `t`'s span, on its `2 p + 2` knots. Every derivative at `t` comes from
+/// these alone (a derivative's control point `i` from the points `i` and `i + 1`, and its span is
+/// the spline's own), by the same operations as from the whole spline. All the points and knots
+/// where the span is not a plain one ([`de_boor`] then answers for the whole spline, or refuses).
+fn support(p: usize, knots: &[f64], n: usize, t: f64) -> (usize, usize, &[f64], f64) {
+    let near = || {
+        if !super::spline::basis_check(p, n, knots) {
+            return None;
+        }
+        let at = onto_knots(knots, p, n, t)?;
+        let first = knots.get(p + 1..n)?.partition_point(|x| *x <= at);
+        let own = knots.get(first..first.checked_add(2 * p + 2)?)?;
+        let inside = *own.get(p)? <= at && at <= *own.get(p + 1)?;
+        inside.then_some((first, p + 1, own, at))
+    };
+    near().unwrap_or((0, n, knots, t))
+}
+
 /// The `i`-th derivative at `t` of the homogeneous B-spline of degree `p` on `knots` over
-/// `pts`, with its rounding: zero past its degree.
+/// `pts`, with its rounding: zero past its degree. Only the points `t` reads are differentiated
+/// ([`support`]).
 fn derivative_at(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
+    let (first, count, own, at) = support(p, knots, pts.len(), t);
+    let near = pts.get(first..first + count).ok_or(Off::Malformed)?;
+    derivative_of(p, own, near, i, at)
+}
+
+/// [`derivative_at`] over all of `pts`.
+fn derivative_of(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
     if i > p {
         return Ok(Hom::default());
     }
@@ -1220,12 +1248,15 @@ pub fn certified_partials(
             let [ku, kv] = n.knots();
             let ctrl = n.ctrl();
             let off = |o: Off| off_message(o, uv);
+            // the part of the net the partials at (u, v) are read from
+            let (u_first, u_count, ku, u) = support(pu, ku, nu, u);
+            let (v_first, v_count, kv, v) = support(pv, kv, nv, v);
             let mut a = [[Hom::default(); MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
             for i in 0..=MAX_PARTIAL_ORDER {
                 // Each v-column's i-th u-derivative at u: a homogeneous curve in v.
-                let line: Vec<Hom> = (0..nv)
+                let line: Vec<Hom> = (v_first..v_first + v_count)
                     .map(|l| {
-                        let col: Vec<Hom> = (0..nu)
+                        let col: Vec<Hom> = (u_first..u_first + u_count)
                             .map(|k| {
                                 ctrl.get(l * nu + k)
                                     .copied()
@@ -1699,7 +1730,7 @@ pub fn partial_bound(
 /// with those arguments; a level whose coefficient `α` lies outside [0, 1] grows its inputs by
 /// at most `|1 − α| + |α|`, so the rounding is the inputs' and de Boor's `γ_(12p+4)` of their
 /// largest coordinate ([`de_boor`]), both times the product `G` of the levels' growths.
-fn bezier_piece(
+pub(super) fn bezier_piece(
     p: usize,
     knots: &[f64],
     k: usize,
@@ -1759,6 +1790,31 @@ fn bezier_piece(
         out.push(b);
     }
     Ok(out)
+}
+
+/// The knot spans (`t ∈ [knots[s], knots[s + 1]]`, not empty) of a direction of degree `deg` over
+/// `count` points that meet `[a, b]`, the first and last taking in what lies past the range's ends:
+/// each with its part of `[a, b]`. `None` for knots that do not fit.
+pub(super) fn spans_met(
+    knots: &[f64],
+    deg: usize,
+    count: usize,
+    [a, b]: [f64; 2],
+) -> Option<Vec<(usize, [f64; 2])>> {
+    let open: Vec<usize> = (deg..count)
+        .filter(|&s| matches!((knots.get(s), knots.get(s + 1)), (Some(x), Some(y)) if x < y))
+        .collect();
+    let (&first, &last) = (open.first()?, open.last()?);
+    let mut out = Vec::new();
+    for &s in &open {
+        let (&x, &y) = (knots.get(s)?, knots.get(s + 1)?);
+        let lo = if s == first { a } else { a.max(x) };
+        let hi = if s == last { b } else { b.min(y) };
+        if lo <= hi {
+            out.push((s, [lo, hi]));
+        }
+    }
+    Some(out)
 }
 
 /// The finest level [`rational_partial_bound`] cuts a piece at: 2^6 = 64 parts, as a blend's
@@ -1889,30 +1945,7 @@ fn rational_partial_bound(
             .copied()
             .map(Hom::exact)
     };
-    // The knot spans (`t ∈ [knots[s], knots[s + 1]]`, not empty) of a direction of degree `deg`
-    // over `count` points that meet `[a, b]`, the first and last taking in what lies past the
-    // range's ends: each with its part of `[a, b]`.
-    let spans = |kk: &[f64], deg: usize, count: usize, [a, b]: [f64; 2]| {
-        let open: Vec<usize> = (deg..count)
-            .filter(|&s| matches!((kk.get(s), kk.get(s + 1)), (Some(x), Some(y)) if x < y))
-            .collect();
-        let (Some(&first), Some(&last)) = (open.first(), open.last()) else {
-            return Err(bad());
-        };
-        let mut out = Vec::new();
-        for &s in &open {
-            let (Some(&x), Some(&y)) = (kk.get(s), kk.get(s + 1)) else {
-                return Err(bad());
-            };
-            let lo = if s == first { a } else { a.max(x) };
-            let hi = if s == last { b } else { b.min(y) };
-            if lo <= hi {
-                out.push((s, [lo, hi]));
-            }
-        }
-        Ok(out)
-    };
-    let windows = spans(kf, q, mf, across)?;
+    let windows = spans_met(kf, q, mf, across).ok_or_else(bad)?;
     // The bound over one piece `[x0, x1]` of knot span `sd` along d, every span across.
     // With it, the least weight there (a lower bound of the weight over the piece).
     let on_piece = |sd: usize, piece: [f64; 2]| -> Result<(f64, f64), EvalError> {
@@ -2066,7 +2099,7 @@ fn rational_partial_bound(
             ));
         }
     }
-    let pieces = spans(k, p, m, along)?;
+    let pieces = spans_met(k, p, m, along).ok_or_else(bad)?;
     let (mut bound, mut least) = (f64::INFINITY, f64::INFINITY);
     'levels: for level in 0..=RATIONAL_BOUND_LEVELS {
         let cuts = 1usize << level;
@@ -2179,6 +2212,36 @@ pub fn strip_shift_bound(
         o * bound + 2.0 * eps
     };
     let shift = shift * (1.0 + gamma(4));
+    if shift.is_finite() {
+        Ok(shift)
+    } else {
+        Err(refused("a shift bound that is not finite"))
+    }
+}
+
+/// A certified bound on how far a spline surface moves when a point of the strip `along` × `across`
+/// moves along `d` by at most `o` within it, taken on each knot span `along` meets by itself:
+/// `o B + 2ε` of [`rational_partial_bound`] over the strip (a polynomial net is a rational one
+/// with one weight), rounded up. [`strip_shift_bound`] takes a polynomial net's [`partial_bound`],
+/// every column along `d`; this follows the span the strip lies on, which is what a strip on a
+/// span of short legs beside spans of long ones needs (a pcurve's points a little past a crease
+/// put on it).
+///
+/// Refused as [`rational_partial_bound`] is (`across` off its knot range, an empty `along`, a
+/// weight not certified positive over the strip, knots that do not fit), and for a move that is
+/// not finite or is negative.
+pub fn piece_shift_bound(
+    s: &EvalSurface,
+    d: usize,
+    along: [f64; 2],
+    across: [f64; 2],
+    o: f64,
+) -> Result<f64, EvalError> {
+    if !(o >= 0.0 && o.is_finite()) {
+        return Err(malformed("a move that is not finite"));
+    }
+    let (bound, eps) = rational_partial_bound(s, d, along, across, f64::INFINITY)?;
+    let shift = (o * bound + 2.0 * eps) * (1.0 + gamma(4));
     if shift.is_finite() {
         Ok(shift)
     } else {

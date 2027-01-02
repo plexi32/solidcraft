@@ -23,7 +23,16 @@
 //! A shell refused with the pieces joined is made again with them apart
 //! (`shell_brep_simple_reporting`).
 //!
-//! Bounds: no recursion; each open face is tried at most once.
+//! A sphere read back from a record can end a rounding short of its poles (at 89.99999999999997
+//! degrees). Two pieces of a dome split through or near the pole are not merged on it, though they
+//! are on the exact sphere. Where a wall still lacks its crossing, the pieces are given the exact
+//! sphere and tried once more, last (solidcraft#36820), where the kernel says so
+//! ([`crate::kernel::WholeRims`]): a shell refused with that join is made again without it, as it
+//! was before.
+//!
+//! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
+//! and a group is tried on the surface of each of its pieces at most once, and on the whole
+//! sphere at most once.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +44,8 @@ use crate::math::Vec3;
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 use crate::offset::shell_seams::sphere_about;
 use crate::query::face::p1::surface_comparison_extent;
-use crate::surface::surface::SurfaceKind;
-use crate::topology::brep::seam_turn::turn_seam;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::seam_turn::{sphere_placed, turn_seam};
 use crate::topology::brep::{p1 as bp1, p5};
 use crate::topology::trimming_tools::check_face;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
@@ -48,12 +57,19 @@ const OP: &str = "offset::offset_executive::open_splits";
 const GROWTH: f64 = 10.0;
 
 /// What a shell does with open faces that are pieces of one surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OpenSplits {
+#[derive(Clone, Copy)]
+pub(super) enum OpenSplits<'a> {
     /// Makes them one face where a wall ends on their surface ([`join`]).
     Joined,
+    /// Makes the cavity of this body, the input with the pieces already one face and its seams turned
+    /// clear after that, and of its open faces. The body the cavity is taken from is the input
+    /// (solidcraft#46240).
+    Of(&'a Brep, &'a [FaceId]),
     /// Takes them as they were picked.
     Apart,
+    /// As [`Self::Joined`], the body completed first past the open faces its hollow does not reach
+    /// ([`super::closed_short`]).
+    Completed,
 }
 
 /// An edge between two open faces on one surface, and the two faces.
@@ -105,16 +121,45 @@ pub(super) fn join(
             .as_ref()
             .and_then(cone_equation)
             .map(|cone| cone.axis);
-        let mut trial = source.clone_standing_for_self_keeping_definitions()?;
-        if !ignored(joined(k, &mut trial, open, met.open, axis))?.unwrap_or(false) {
-            continue;
+        // the pieces are joined on the surface of one of them, and which one decides where the
+        // joined face's seam runs: another's is tried while a wall still lacks its crossing, so
+        // the order the pieces were picked in decides nothing
+        let others = pieces.iter().copied().filter(|&f| f != met.open);
+        let mut best: Option<(usize, Brep, Vec<FaceId>)> = None;
+        let own = std::iter::once(met.open).chain(others);
+        let tries = own.map(|on| (on, false)).chain([(met.open, true)]);
+        let exact = k.whole_rims.taken() && !lacking(&before, &pieces).is_empty();
+        for (on, whole) in tries {
+            k.check_cancelled(OP)?;
+            // where the pieces hold every crossing apart, nothing asks for the exact sphere
+            if whole && !exact {
+                continue;
+            }
+            let mut trial = source.clone_standing_for_self_keeping_definitions()?;
+            if !ignored(joined(k, &mut trial, open, on, whole, axis))?.unwrap_or(false) {
+                continue;
+            }
+            let now: Vec<FaceId> = open
+                .iter()
+                .copied()
+                .filter(|&f| trial.face(f).is_ok())
+                .collect();
+            let after = crossings(k, &mut trial, &now, wall)?;
+            if !improves(&before, &after, &pieces) {
+                continue;
+            }
+            let lack = lacking(&after, &pieces).len();
+            if best.as_ref().is_none_or(|&(least, ..)| lack < least) {
+                if whole {
+                    k.whole_rims.note();
+                }
+                best = Some((lack, trial, now));
+            }
+            if lack == 0 {
+                break;
+            }
         }
-        let now: Vec<FaceId> = open
-            .iter()
-            .copied()
-            .filter(|&f| trial.face(f).is_ok())
-            .collect();
-        if improves(&before, &crossings(k, &mut trial, &now, wall)?, &pieces) {
+        if let Some((_, trial, now)) = best {
             *source = trial;
             *open = now;
             changed = true;
@@ -126,14 +171,16 @@ pub(super) fn join(
 /// Whether the crossings `after` on the faces `pieces` joined are better held than `before`: no
 /// wall lacks one it had, and, where some lacked theirs, one has it now.
 fn improves(before: &[Met], after: &[Met], pieces: &BTreeSet<FaceId>) -> bool {
-    let lacking = |all: &[Met]| -> BTreeSet<FaceId> {
-        all.iter()
-            .filter(|met| !met.held && pieces.contains(&met.open))
-            .map(|met| met.wall)
-            .collect()
-    };
-    let (was, is) = (lacking(before), lacking(after));
+    let (was, is) = (lacking(before, pieces), lacking(after, pieces));
     is.is_subset(&was) && (is.len() < was.len() || was.is_empty())
+}
+
+/// The walls whose crossing on one of the faces `pieces` that face does not hold.
+fn lacking(all: &[Met], pieces: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
+    all.iter()
+        .filter(|met| !met.held && pieces.contains(&met.open))
+        .map(|met| met.wall)
+        .collect()
 }
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`
@@ -150,7 +197,7 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
             if open.contains(&face) {
                 return Ok(None);
             }
-            Ok(ignored(inset_surface(k, b, face, wall))?.flatten())
+            Ok(ignored(inset_surface(k, b, face, wall, b.tolerance()))?.flatten())
         };
         let Some(moved) = inset(b, at.wall)? else {
             continue;
@@ -174,25 +221,36 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
 ///
 /// The pieces of a sphere can each have a seam of their own (read back from a file, or turned
 /// apart by `shell_seams`): joined so, one would end inside the face. Each is first given
-/// `face`'s sphere, and so its seam. The joined sphere is then placed about `axis`, the axis of
-/// the wall, which runs through its centre: with a pole beside the rim the offset's rim can pass
-/// over it.
+/// `face`'s sphere, and so its seam; with `whole`, that sphere made exact from pole to pole, and
+/// `false` where it is so already or is no sphere ([`whole_sphere`]). The joined sphere is then
+/// placed about `axis`, the axis of the wall, which runs through its centre: with a pole beside the
+/// rim the offset's rim can pass over it.
 fn joined(
     k: &mut Kernel,
     b: &mut Brep,
     open: &[FaceId],
     face: FaceId,
+    whole: bool,
     axis: Option<Vec3>,
 ) -> Result<bool> {
     let (pieces, _) = piece(&splits(k, b, open)?, face);
     let tolerances: BTreeMap<EdgeId, f64> =
         b.edges().iter().map(|(e, r)| (e, r.tolerance)).collect();
-    let sphere = b.face(face)?.surface.clone();
+    let sphere = if whole {
+        let Some(sphere) = whole_sphere(k, b, face)? else {
+            return Ok(false);
+        };
+        Some(sphere)
+    } else {
+        b.face(face)?.surface.clone()
+    };
     if let Some(sphere) = sphere.filter(|s| matches!(s.kind(), SurfaceKind::Sphere(_))) {
         for &f in &pieces {
+            // the exact sphere reads as equal to one a rounding short of it, and is given all the
+            // same
             let same = match b.face(f)?.surface.as_ref() {
-                Some(own) => own.approx_eq(k, &sphere)?,
-                None => false,
+                Some(own) if !whole => own.approx_eq(k, &sphere)?,
+                _ => false,
             };
             if !same {
                 turn_seam(k, b, f, sphere.clone())?;
@@ -238,6 +296,31 @@ fn joined(
         .iter()
         .any(|(e, r)| r.tolerance > tolerances.get(&e).map_or(allowed, |had| had.max(allowed)));
     Ok(left.len() < pieces.len() && !grown)
+}
+
+/// The sphere of `face` made exact, all the way round and from pole to pole, its poles and its
+/// seam where that sphere has them; `None` where it is exactly so already, is no sphere, or has a
+/// procedural definition, which it keeps. No tolerance: a rounding short of a pole is what keeps
+/// two pieces from merging.
+///
+/// # Errors
+///
+/// Those of the face and of the sphere's construction.
+fn whole_sphere(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<Surface>> {
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let covers = surface.step_uv_domain();
+    let (round, up) = (covers.u_interval(), covers.v_interval());
+    let is_whole = round.length() >= 360.0 && up.min() <= -90.0 && up.max() >= 90.0;
+    if is_whole || surface.procedural_definition().is_some() {
+        return Ok(None);
+    }
+    let at = *sphere.base().position();
+    sphere_placed(k, sphere, at.x_axis(), at.y_axis()).map(Some)
 }
 
 /// Each edge of `b` between two faces of `open` on one surface, with the two faces.

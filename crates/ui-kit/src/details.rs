@@ -259,6 +259,11 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
     changed.then(|| DetailEvent::Change(field.id.clone(), value))
 }
 
+/// A label of a narrow cell with its `whole` text under the pointer, once: a label cut short would show that by itself as well.
+fn whole_on_hover(ui: &mut Ui, text: RichText, whole: &str) {
+    ui.add(egui::Label::new(text).show_tooltip_when_elided(false)).backing_on_hover_text(whole);
+}
+
 /// Fixed caption and actions surround one bounded scrolling body. The six-row findings
 /// preview expands inside that body; it never creates another popup or steals CAD input.
 pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, focus: Option<&str>) -> Vec<DetailEvent> {
@@ -287,7 +292,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
             .show(ui, |ui| {
                 if !description.settings.is_empty() {
                     heading(ui, solidcraft_ui_text::tr_by_id("ui.details_settings"));
-                    super::settings_form(ui, t.form_label_width, |ui| {
+                    let labels: Vec<&str> = description.settings.iter().filter(|field| !field.stacked).map(|field| field.label.as_str()).collect();
+                    super::fitted_form(ui, &labels, |ui| {
                         for field in &description.settings {
                             ui.push_id(&field.id, |ui| {
                                 if let Some(event) = setting(ui, field, focus == Some(field.id.as_str())) {
@@ -299,8 +305,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                 }
                 if !description.key.is_empty() {
                     heading(ui, solidcraft_ui_text::tr_by_id("ui.details_key"));
-                    for row in &description.key {
-                        ui.horizontal(|ui| {
+                    for (index, row) in description.key.iter().enumerate() {
+                        let shown = ui.horizontal(|ui| {
                             patterned_swatch(ui, row.colour, row.pattern, row.pattern_colour);
                             let label = RichText::new(&row.label);
                             ui.label(if row.numeric { label.monospace() } else { label });
@@ -308,6 +314,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                 ui.label(RichText::new(&row.value).monospace());
                             });
                         });
+                        solidcraft_ui_registry::publish_rect(&format!("details:key:{index}"), shown.response.rect);
                     }
                 }
                 if !description.findings.is_empty() {
@@ -324,11 +331,11 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                             let (rect, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
                                             crate::icons::paint_icon(ui.painter(), rect, "warning", 1.0);
                                         }
-                                        ui.label(&row.label).backing_on_hover_text(&row.label);
+                                        whole_on_hover(ui, RichText::new(&row.label), &row.label);
                                     });
                                 });
                                 cells.cell(|ui| {
-                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small)).backing_on_hover_text(&row.value);
+                                    whole_on_hover(ui, RichText::new(&row.value).monospace().size(t.font_small), &row.value);
                                 });
                                 cells.cell(|ui| {
                                     if row.target {

@@ -1,15 +1,19 @@
 //! Canvas to Sketch: traces a canvas image into a sketch lying exactly on it.
 //!
 //! The image is reduced to the requested resolution (512 pixels by default), the drawing is told from the background
-//! automatically (Otsu threshold; inverted when the border is dark), its outlines are found with
+//! automatically (Otsu threshold; inverted when the border is dark; when nothing shows on white, the transparent
+//! pixels are the background, whatever colour the drawing has), its outlines are found with
 //! interpolated marching squares, simplified, and written as lines (straight runs, with sharp
-//! corners rebuilt) and cubic Bézier splines (curved runs). Holes stay holes.
+//! corners rebuilt) and cubic Bézier splines (curved runs). Holes stay holes. With `shapes`
+//! `simple` an outline is written as the lines, arcs and circles it was drawn with instead
+//! ([`cad_geom::outline_shapes`]).
 //!
 //! A canvas is capped by file size, not by pixel count, so the image's declared width × height
 //! is checked before anything is decoded (a small, highly compressible PNG can declare a huge
 //! size), and the decoder itself runs under the same limit.
 
 use cad_geom::det::DetMath;
+use cad_geom::outline_shapes::{OutlineShape, outline_shapes};
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_doc::canvas::{Canvas, image_info};
@@ -35,13 +39,16 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("canvas.to_sketch", "Ca
         "at?: [x, y] a point on the canvas plane (mm), or a list of such points; given, only the region joined to each point whose colour is within ",
         "tolerance of the colour there is traced, the regions of all the points together as one sketch; tolerance?: colour difference 0-100 (default 20), with at. ",
         "regions?: [{at: [x, y], tolerance: 0-100}, ...] (1-64 regions) traces regions with independent tolerances; cannot be combined with at or tolerance. ",
-        "resolution?: longest working side in pixels, 1-40000000 (default 512); never enlarges the source image"
+        "resolution?: longest working side in pixels, 1-40000000 (default 512); never enlarges the source image; ",
+        "shapes?: simple (sharp corners, lines, arcs and circles where the outline follows them, few splines for the rest: a lighter sketch)"
     ))];
 
 const WORK_RES: u32 = 512;
 /// The colour tolerance (percent) when `at` is given without one.
 const DEFAULT_TOLERANCE: f64 = 20.0;
 const MAX_LOOPS: usize = 2000;
+/// The smallest outline kept, as a share of the picture.
+const MIN_AREA: f64 = 0.0004;
 /// The most points `at` takes in one call.
 const MAX_REGIONS: usize = 64;
 /// The largest image traced, in pixels (decoded as RGBA: 160 MB).
@@ -70,31 +77,36 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if keep_small_contours && p.get("regions").is_none_or(Value::is_null) {
         return Err(bad(cmd, "`keep_small_contours` requires `regions`"));
     }
+    let simple = match p.get("shapes") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(shapes)) if shapes == "simple" => true,
+        _ => return Err(bad(cmd, "`shapes` must be simple, or left out")),
+    };
     let resolution = resolution_params(p, cmd)?;
-    let Loaded { w, h, ink, rgb } = load(bytes, canvas.orientation, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
+    let Loaded { w, h, ink, rgba } = load(bytes, canvas.orientation, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
     // An anchored canvas is traced where its frame shows it: into its sketch's plane, each pixel
     // placed through the frame's corners (stretched, turned and mirrored as shown).
     let anchored = canvas.anchor.as_ref().and_then(|a| {
         let frame = s.doc.canvas_anchor_frame(&canvas, a, &s.model.state()).ok()?;
-        match s.doc.feature(a.sketch).map(|f| &f.kind) {
-            Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) => Some((plane.clone(), frame)),
-            _ => None,
-        }
+        let feature = s.doc.feature(a.sketch)?;
+        let solidcraft_doc::FeatureKind::Sketch { plane, sketch } = &feature.kind else { return None };
+        Some((plane.clone(), sketch.plane_translation.map(|by| (feature.component, by)), frame))
     });
     // Image pixels -> canvas plane: width as the canvas, centred, turned and mirrored like it.
     let sc = match &anchored {
-        Some((_, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
+        Some((_, _, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
         None => canvas.width / w as f64,
     };
-    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, k)| *k), [w, h]);
+    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, _, k)| *k), [w, h]);
     let tf = |q| placement.point(q);
+    let whole = region.is_none();
     let (ink, threshold) = match region {
         Some(regions) => {
             // The regions of all the points, together: a pixel is in when any region has it.
             let mut mask = vec![0.0; w * h];
             for (at, tolerance) in regions {
                 let [x, y] = placement.pixel(at).ok_or_else(|| bad(cmd, "`at` is outside the canvas image"))?;
-                for (m, f) in mask.iter_mut().zip(flood(&rgb, w, h, (x, y), tolerance)) {
+                for (m, f) in mask.iter_mut().zip(flood(&rgba, w, h, (x, y), tolerance)) {
                     *m = f64::max(*m, f);
                 }
             }
@@ -109,11 +121,16 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             (ink, t)
         }
     };
-    let mut opts = Opts { threshold, ..Opts::default() };
+    let mut opts = Opts { threshold, keep_raw: simple, ..Opts::default() };
     if keep_small_contours {
         opts.min_area = 0.0;
     }
-    let loops = trace(&ink, w, h, &opts);
+    let mut loops = trace(&ink, w, h, &opts);
+    // A drawing too light to show on white paper still stands out from transparent pixels (#37032).
+    if let Some(cover) = (whole && loops.is_empty()).then(|| coverage(&rgba)).flatten() {
+        opts.threshold = otsu(&cover);
+        loops = trace(&cover, w, h, &opts);
+    }
     if loops.is_empty() {
         return Err(bad(
             cmd,
@@ -126,7 +143,13 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let straight = opts.straight_min * w.max(h) as f64;
     let mut geom = Vec::new();
+    // Read in the canvas's plane, so a circle of a stretched picture is one only where it shows as one.
+    let pixel = f64::max((tf(Vec2::new(1.0, 0.0)) - tf(Vec2::ZERO)).len(), (tf(Vec2::new(0.0, 1.0)) - tf(Vec2::ZERO)).len());
     for l in &loops {
+        if simple && let Some(shapes) = outline_shapes(&l.raw.iter().map(|q| tf(*q)).collect::<Vec<_>>(), pixel) {
+            geom.extend(shapes.into_iter().map(shape_geom));
+            continue;
+        }
         let mut cur = l.points.first().copied().unwrap_or_default();
         for seg in segments(l, &opts, straight) {
             match seg {
@@ -137,12 +160,25 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| s.doc.free_sketch_name(&format!("{} sketch", canvas.name)));
-    let plane = anchored.map_or_else(|| canvas.plane.clone(), |(plane, _)| plane);
-    let r = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), plane, None)?;
-    // `sketch.create` always reports the id of the sketch it made.
-    let id = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
-    // A sketch takes its name trimmed, and a blank one is numbered: the reply says what it is called.
-    let name = r.get("name").and_then(Value::as_str).map_or(name, str::to_string);
+    let (mut plane, offset) = match anchored {
+        Some((plane, offset, _)) => (plane, offset),
+        None => (canvas.plane.clone(), None),
+    };
+    // The frame corners are sketch-local. Carry the captured plane and its offset into
+    // the trace's component together, so a turned part turns the picture too.
+    let translation = match offset {
+        Some((owner, by)) if owner != s.active_component => {
+            let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "the target's frame is not invertible"))?;
+            let change = solidcraft_doc::mat_mul(&inverse, &s.design_document().component_transform(owner));
+            solidcraft_doc::reframe_plane_placements(&mut plane, &change, |_| solidcraft_doc::IDENTITY)?;
+            solidcraft_doc::map_plane_ref(&change, &mut plane);
+            Some(solidcraft_doc::apply_vector(&change, by))
+        }
+        Some((_, by)) => Some(by),
+        None => None,
+    };
+    let made = super::sketch::sketch_on_plane_with_translation(s, &json!({ "name": name }), plane, None, translation)?;
+    let (id, name) = (made.sketch, made.name);
     let tol = (sc * 0.01).max(1e-6);
     let made = super::sketch::edit_solve(s, &json!({}), cmd, false, |sk, _| {
         let (cs, _) = super::sketch_import::add_geometry(sk, &geom, &|q| q, 1.0, tol)?;
@@ -164,12 +200,22 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// A shape of an outline as sketch geometry.
+fn shape_geom(shape: OutlineShape) -> Geom2 {
+    match shape {
+        OutlineShape::Circle(c, r) => Geom2::Circle(c, r),
+        OutlineShape::Line(a, b) => Geom2::Line(a, b),
+        OutlineShape::Arc { center: c, from: a, to: b, ccw: true } => Geom2::Arc { c, a, b },
+        OutlineShape::Arc { center: c, from: b, to: a, ccw: false } => Geom2::Arc { c, a, b },
+        OutlineShape::Cubic(pts) => Geom2::Spline { pts: pts.to_vec(), control: true, degree: 3 },
+    }
+}
+
 fn pick(s: &Session, p: &Value, cmd: &str) -> Result<Canvas> {
     let all = &s.doc.canvases;
     let found = match p.get("canvas") {
         None | Some(Value::Null) => all.last(),
-        Some(Value::Number(n)) => all.iter().find(|c| c.id.to_string() == n.to_string()),
-        Some(Value::String(x)) => all.iter().find(|c| c.id.to_string() == *x || c.name == *x),
+        Some(key @ (Value::Number(_) | Value::String(_))) => super::sketch_canvas::index_of(s, key, cmd)?.and_then(|i| all.get(i)),
         _ => return Err(bad(cmd, "`canvas` must be an id or a name")),
     };
     found.cloned().ok_or_else(|| {
@@ -203,12 +249,13 @@ fn resolution_params(p: &Value, cmd: &str) -> Result<u32> {
     }
 }
 
-/// The picture at working size: its size, the ink (below) and each pixel's colour.
+/// The picture at working size: its size, the ink (below) and each pixel's colour as laid on black
+/// paper, with its opacity (0-255 each).
 struct Loaded {
     w: usize,
     h: usize,
     ink: Vec<f64>,
-    rgb: Vec<[f64; 3]>,
+    rgba: Vec<[f64; 4]>,
 }
 
 /// Independent `regions`, or legacy `at` points sharing `tolerance`: `None` without a pick.
@@ -266,7 +313,7 @@ pub struct PreparedTrace {
     resolution: u32,
     w: usize,
     h: usize,
-    rgb: std::sync::Arc<[[f64; 3]]>,
+    rgba: std::sync::Arc<[[f64; 4]]>,
 }
 
 impl PreparedTrace {
@@ -286,8 +333,8 @@ impl PreparedTrace {
         if !(1..=Self::SOURCE_RESOLUTION).contains(&resolution) || u64::from(w) * u64::from(h) > MAX_PIXELS {
             return None;
         }
-        let Loaded { w, h, rgb, .. } = load(bytes, orientation, resolution)?;
-        Some(Self { resolution, w, h, rgb: rgb.into() })
+        let Loaded { w, h, rgba, .. } = load(bytes, orientation, resolution)?;
+        Some(Self { resolution, w, h, rgba: rgba.into() })
     }
 
     /// The requested limit, used to distinguish cached previews at different resolutions.
@@ -306,7 +353,7 @@ impl PreparedTrace {
         if x >= self.w || y >= self.h || !(0.0..=100.0).contains(&tolerance) {
             return Vec::new();
         }
-        flood(&self.rgb, self.w, self.h, (x, y), tolerance)
+        flood(&self.rgba, self.w, self.h, (x, y), tolerance)
     }
 }
 
@@ -377,14 +424,19 @@ impl TracePlacement {
 }
 
 /// 1.0 for the pixels joined (4-way) to `seed` whose colour is within `tolerance` percent of the
-/// seed's, 0.0 elsewhere. Iterative, one visit per pixel.
-fn flood(rgb: &[[f64; 3]], w: usize, h: usize, seed: (usize, usize), tolerance: f64) -> Vec<f64> {
+/// seed's, 0.0 elsewhere. Iterative, one visit per pixel. Colours are compared on white paper and
+/// on black, and the larger difference counts: a transparent pixel is like no visible colour.
+fn flood(rgba: &[[f64; 4]], w: usize, h: usize, seed: (usize, usize), tolerance: f64) -> Vec<f64> {
     let mut mask = vec![0.0; w * h];
-    let Some(&base) = rgb.get(seed.1 * w + seed.0) else { return mask };
+    let Some(&[r0, g0, b0, a0]) = rgba.get(seed.1 * w + seed.0) else { return mask };
     // The largest colour distance is white to black: sqrt(3) * 255.
     let limit = tolerance / 100.0 * 3f64.sqrt() * 255.0;
     let near = |i: usize| {
-        rgb.get(i).is_some_and(|c| ((c[0] - base[0]).det_powi(2) + (c[1] - base[1]).det_powi(2) + (c[2] - base[2]).det_powi(2)).sqrt() <= limit)
+        rgba.get(i).is_some_and(|&[r, g, b, a]| {
+            // `paper` is how much more white paper shows through this pixel than through the seed.
+            let close = |paper: f64| ((r - r0 + paper).det_powi(2) + (g - g0 + paper).det_powi(2) + (b - b0 + paper).det_powi(2)).sqrt() <= limit;
+            close(a0 - a) && close(0.0)
+        })
     };
     let mut stack = vec![(seed.0, seed.1)];
     if let Some(m) = mask.get_mut(seed.1 * w + seed.0) {
@@ -423,14 +475,11 @@ fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
     let k = (resolution as f64 / iw.max(ih) as f64).min(1.0);
     let (w, h) = (((iw as f64 * k).round() as u32).max(1), ((ih as f64 * k).round() as u32).max(1));
     let img = if k < 1.0 { image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle) } else { img };
-    // Colour on white paper (transparent counts as white), 0-255 per channel.
-    let rgb: Vec<[f64; 3]> = img
+    let rgba: Vec<[f64; 4]> = img
         .pixels()
         .map(|px| {
-            let [r, g, b, a] = px.0;
-            let a = a as f64 / 255.0;
-            let over = |c: u8| c as f64 * a + 255.0 * (1.0 - a);
-            [over(r), over(g), over(b)]
+            let [r, g, b, a] = px.0.map(f64::from);
+            [r * a / 255.0, g * a / 255.0, b * a / 255.0, a]
         })
         .collect();
     let mut ink: Vec<f64> = img
@@ -456,7 +505,14 @@ fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
     if !border.is_empty() && border.iter().sum::<f64>() / border.len() as f64 > 0.5 {
         ink.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
-    Some(Loaded { w, h, ink, rgb })
+    Some(Loaded { w, h, ink, rgba })
+}
+
+/// How opaque each pixel is (0 … 1), when enough of the picture is transparent to be its background.
+fn coverage(rgba: &[[f64; 4]]) -> Option<Vec<f64>> {
+    let cover: Vec<f64> = rgba.iter().map(|px| px[3] / 255.0).collect();
+    let clear = cover.iter().filter(|a| **a < 0.5).count();
+    (clear > 0 && clear as f64 >= MIN_AREA * cover.len() as f64).then_some(cover)
 }
 
 /// The threshold that best splits drawing from background (Otsu), taken halfway between both.
@@ -497,16 +553,20 @@ struct Opts {
     min_area: f64,
     corner_angle: f64,
     straight_min: f64,
+    /// Whether the outlines keep the points they were found at.
+    keep_raw: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { threshold: 0.5, blur: 1, tolerance: 1.0, min_area: 0.0004, corner_angle: 50.0, straight_min: 0.04 }
+        Opts { threshold: 0.5, blur: 1, tolerance: 1.0, min_area: MIN_AREA, corner_angle: 50.0, straight_min: 0.04, keep_raw: false }
     }
 }
 
 struct Loop {
     points: Vec<Vec2>,
+    /// The points it was found at, before any was dropped or moved (empty unless asked for).
+    raw: Vec<Vec2>,
     /// How far the original outline strays from each simplified span (px), and the line
     /// through the span's inner samples, used to keep straight spans straight.
     dev: Vec<f64>,
@@ -571,7 +631,7 @@ fn trace(ink: &[f64], w: usize, h: usize, o: &Opts) -> Vec<Loop> {
         let ys = simp.iter().map(|q| q.y);
         let bbox =
             [xs.clone().fold(f64::MAX, f64::min), ys.clone().fold(f64::MAX, f64::min), xs.fold(f64::MIN, f64::max), ys.fold(f64::MIN, f64::max)];
-        loops.push(Loop { points: simp, dev, area: a, depth: 0, bbox });
+        loops.push(Loop { points: simp, raw: if o.keep_raw { pts } else { Vec::new() }, dev, area: a, depth: 0, bbox });
         if loops.len() >= MAX_LOOPS {
             break;
         }
@@ -881,6 +941,9 @@ fn segments(l: &Loop, o: &Opts, straight: f64) -> Vec<Seg> {
 mod tests {
     use cad_geom::det::DetMath;
     use serde_json::json;
+    use solidcraft_doc::FeatureKind;
+    use solidcraft_geom::prelude::*;
+    use solidcraft_sketch::CurveKind;
 
     use crate::Session;
     use crate::tests::image_file;
@@ -938,6 +1001,210 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.doc.find_feature("Pic sketch").is_none());
         assert!(s.execute("canvas.to_sketch", &json!({"canvas": "nope"})).is_err());
+    }
+
+    /// A session with a 100 mm wide canvas of a `size` x `size` picture whose pixels `colour` gives.
+    fn painted(size: u32, colour: impl Fn(u32, u32) -> [u8; 4]) -> Session {
+        let img = image::RgbaImage::from_fn(size, size, |x, y| image::Rgba(colour(x, y)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        let mut s = Session::default();
+        s.execute("canvas.insert", &json!({"path": image_file(&out.into_inner()), "plane": "XY", "width": 100})).unwrap();
+        s
+    }
+
+    const CLEAR: [u8; 4] = [0; 4];
+    const WHITE: [u8; 4] = [255; 4];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    /// The curves of the sketch a reply names, by kind: lines, arcs, circles, others.
+    fn kinds(s: &Session, r: &serde_json::Value) -> [usize; 4] {
+        let FeatureKind::Sketch { sketch, .. } = &s.doc.feature(r["sketch"].as_u64().unwrap()).unwrap().kind else { panic!("{r}") };
+        let mut n = [0; 4];
+        for c in &sketch.curves {
+            n[match c.kind {
+                CurveKind::Line { .. } => 0,
+                CurveKind::Arc { .. } => 1,
+                CurveKind::Circle { .. } => 2,
+                _ => 3,
+            }] += 1;
+        }
+        n
+    }
+
+    /// #18423: a 40 x 24 mm plate with a 6 mm hole, as a 600 x 400 picture 60 mm wide, is four lines
+    /// and a circle, where it was splines at every corner and round the hole.
+    #[test]
+    fn simple_shapes_trace_a_plate_as_lines_and_a_circle() {
+        let plate = |x: u32, y: u32| {
+            let hole = (f64::from(x) + 0.5 - 220.0).det_powi(2) + (f64::from(y) + 0.5 - 200.0).det_powi(2) < 900.0;
+            if (100..500).contains(&x) && (80..320).contains(&y) && !hole { BLACK } else { WHITE }
+        };
+        let img = image::RgbaImage::from_fn(600, 400, |x, y| image::Rgba(plate(x, y)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        let path = image_file(&out.into_inner());
+        for resolution in [512, 600] {
+            let mut s = Session::default();
+            s.execute("canvas.insert", &json!({"path": path, "plane": "XY", "width": 60})).unwrap();
+            let r = s.execute("canvas.to_sketch", &json!({"shapes": "simple", "resolution": resolution})).unwrap();
+            assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(1)), "{r}");
+            assert_eq!(kinds(&s, &r), [4, 0, 1, 0], "{resolution}");
+            let mut a: Vec<f64> = s.model.state().sketch(r["sketch"].as_u64().unwrap()).unwrap().profiles.iter().map(|p| p.area).collect();
+            a.sort_by(f64::total_cmp);
+            let hole = std::f64::consts::PI * 9.0;
+            // The sides within 0.05 mm of 40 and 24, the diameter within 0.05 mm of 6.
+            assert!(a.len() == 2 && (a[0] - hole).abs() < 0.5 && (a[1] - (960.0 - hole)).abs() < 3.0, "{resolution}: {a:?}");
+            // Without the choice the sketch is what it was.
+            let plain = s.execute("canvas.to_sketch", &json!({})).unwrap();
+            assert!(kinds(&s, &plain)[3] > 10, "{:?}", kinds(&s, &plain));
+        }
+    }
+
+    /// A disc that a leaf bites into: its edge, most of a circle between two thin spikes, is one arc.
+    #[test]
+    fn simple_shapes_keep_most_of_a_circle_as_one_arc() {
+        let bitten = |x: u32, y: u32| {
+            let (x, y) = (f64::from(x) + 0.5 - 200.0, f64::from(y) + 0.5 - 200.0);
+            let t = (x + 48.0) / 97.0;
+            let half = 97.0 * (std::f64::consts::PI * t).det_sin();
+            let leaf = (0.0..1.0).contains(&t) && y - 137.0 > -0.32 * half * (1.3 - t) && y - 137.0 < 0.22 * half;
+            if x.det_powi(2) + y.det_powi(2) < 154.0 * 154.0 && !leaf { BLACK } else { WHITE }
+        };
+        let mut s = painted(400, bitten);
+        let r = s.execute("canvas.to_sketch", &json!({"shapes": "simple"})).unwrap();
+        let FeatureKind::Sketch { sketch, .. } = &s.doc.feature(r["sketch"].as_u64().unwrap()).unwrap().kind else { panic!("{r}") };
+        // 154 pixels of a quarter of a millimetre.
+        let rim = sketch
+            .curves
+            .iter()
+            .filter(|c| match c.kind {
+                CurveKind::Arc { c, a, .. } => sketch.point(c).zip(sketch.point(a)).is_some_and(|(c, a)| ((c - a).len() - 38.5).abs() < 0.1),
+                _ => false,
+            })
+            .count();
+        assert_eq!(rim, 1, "{:?}", kinds(&s, &r));
+    }
+
+    /// A round part of a canvas stretched to twice its height shows as an ellipse, and is traced as
+    /// one; a rounded bar keeps its sides and gets arcs for its ends.
+    #[test]
+    fn simple_shapes_follow_what_the_canvas_shows() {
+        let bar = |x: u32, y: u32| {
+            let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let end = (x - 200.0).abs() - 80.0;
+            if (y - 200.0).det_powi(2) + end.max(0.0).det_powi(2) < 1600.0 { BLACK } else { WHITE }
+        };
+        let mut s = painted(400, bar);
+        let r = s.execute("canvas.to_sketch", &json!({"shapes": "simple"})).unwrap();
+        assert_eq!(kinds(&s, &r), [2, 2, 0, 0]);
+        // 160 x 80 pixels between half circles of 40, a quarter of a millimetre each.
+        let area = 40.0 * 20.0 + std::f64::consts::PI * 100.0;
+        assert!(areas(&s, &r).iter().any(|a| (a - area).abs() < area * 0.01), "{:?}", areas(&s, &r));
+        let disc = |x: u32, y: u32| if (f64::from(x) - 199.5).det_powi(2) + (f64::from(y) - 199.5).det_powi(2) < 10000.0 { BLACK } else { WHITE };
+        let mut s = painted(400, disc);
+        let canvas = s.doc.canvases[0].id;
+        let r = s.execute("canvas.to_sketch", &json!({"shapes": "simple"})).unwrap();
+        assert_eq!(kinds(&s, &r), [0, 0, 1, 0]);
+        s.execute("canvas.edit", &json!({"canvas": canvas, "height": 200})).unwrap();
+        let r = s.execute("canvas.to_sketch", &json!({"shapes": "simple"})).unwrap();
+        let [lines, arcs, circles, splines] = kinds(&s, &r);
+        assert!((lines, arcs, circles) == (0, 0, 0) && splines <= 12, "{:?}", kinds(&s, &r));
+        for shapes in [json!("round"), json!(1), json!(true)] {
+            assert!(s.execute("canvas.to_sketch", &json!({"shapes": shapes})).is_err(), "{shapes}");
+        }
+    }
+
+    /// Transparent pixels are the background whatever colour the drawing has (#37032): a square on
+    /// them, half as wide as the 100 mm canvas, is one 50 x 50 mm outline, traced whole or picked.
+    /// The 1200 pixel pictures are reduced to the working size first.
+    #[test]
+    fn a_drawing_of_any_colour_on_transparency_is_traced() {
+        for size in [200, 1200] {
+            for colour in [WHITE, [255, 255, 0, 255], [128, 128, 128, 255], BLACK] {
+                let middle = size / 4..size / 4 * 3;
+                let mut s = painted(size, |x, y| if middle.contains(&x) && middle.contains(&y) { colour } else { CLEAR });
+                for params in [json!({}), json!({"at": [0.0, 0.0]})] {
+                    let r = s.execute("canvas.to_sketch", &params).unwrap_or_else(|e| panic!("{size} {colour:?} {params}: {e}"));
+                    assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{size} {colour:?} {params}: {r}");
+                    let a = areas(&s, &r);
+                    assert!(a.len() == 1 && (a[0] - 2500.0).abs() < 2500.0 * 0.03, "{size} {colour:?} {params}: {a:?}");
+                }
+            }
+        }
+    }
+
+    /// A black outline round a white fill, on transparency, keeps tracing as the outline: the dark
+    /// drawing decides, and the white inside it stays a hole.
+    #[test]
+    fn a_dark_outline_with_a_white_fill_on_transparency_keeps_its_hole() {
+        let within = |x: u32, y: u32, edge: u32| (edge..200 - edge).contains(&x) && (edge..200 - edge).contains(&y);
+        let mut s = painted(200, |x, y| match (within(x, y, 60), within(x, y, 50)) {
+            (true, _) => WHITE,
+            (_, true) => BLACK,
+            _ => CLEAR,
+        });
+        let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(1)), "{r}");
+    }
+
+    /// Dark specks too small to be an outline do not hide a white square on transparency.
+    #[test]
+    fn dark_specks_do_not_hide_a_white_drawing_on_transparency() {
+        let mut s = painted(200, |x, y| match ((50..150).contains(&x) && (50..150).contains(&y), x % 20 == 5 && y % 20 == 5) {
+            (true, true) => BLACK,
+            (true, false) => WHITE,
+            _ => CLEAR,
+        });
+        let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{r}");
+        let a = areas(&s, &r);
+        assert!(a.len() == 1 && (a[0] - 2500.0).abs() < 2500.0 * 0.03, "{a:?}");
+    }
+
+    /// A white drawing that fills most of the picture's border is traced, not the transparent strip
+    /// beside it: 150 of 200 columns are 75 x 100 mm.
+    #[test]
+    fn a_white_drawing_on_the_border_is_traced_not_the_transparency() {
+        let mut s = painted(200, |x, _| if x < 150 { WHITE } else { CLEAR });
+        let r = s.execute("canvas.to_sketch", &json!({})).unwrap();
+        let a = areas(&s, &r);
+        assert!(a.len() == 1 && (a[0] - 7500.0).abs() < 7500.0 * 0.03, "{a:?}");
+    }
+
+    /// A pick tells any colour from the transparent pixels round it: a small black square, a faint
+    /// black one, and a white one beside a black one.
+    #[test]
+    fn a_pick_on_transparency_finds_dark_faint_and_white_shapes() {
+        let square = |x: u32, y: u32, half: u32| (100 - half..100 + half).contains(&x) && (100 - half..100 + half).contains(&y);
+        let mut s = painted(200, |x, y| if square(x, y, 4) { BLACK } else { CLEAR });
+        let small = json!({"regions": [{"at": [0.0, 0.0], "tolerance": 0}], "keep_small_contours": true});
+        let r = s.execute("canvas.to_sketch", &small).unwrap();
+        assert_eq!((r["outlines"].as_u64(), r["holes"].as_u64()), (Some(1), Some(0)), "{r}");
+        let mut s = painted(200, |x, y| if square(x, y, 50) { [0, 0, 0, 20] } else { CLEAR });
+        let r = s.execute("canvas.to_sketch", &json!({"at": [0.0, 0.0], "tolerance": 0})).unwrap();
+        let a = areas(&s, &r);
+        assert!(a.len() == 1 && (a[0] - 2500.0).abs() < 2500.0 * 0.03, "{a:?}");
+        // White from x 20 to 80 and black from x 120 to 180, both y 70 to 130: 30 x 30 mm each.
+        let mut s = painted(200, |x, y| match ((70..130).contains(&y), x) {
+            (true, 20..80) => WHITE,
+            (true, 120..180) => BLACK,
+            _ => CLEAR,
+        });
+        for x in [-25.0, 25.0] {
+            let r = s.execute("canvas.to_sketch", &json!({"at": [x, 0.0]})).unwrap();
+            let a = areas(&s, &r);
+            assert!(a.len() == 1 && (a[0] - 900.0).abs() < 900.0 * 0.03, "{x}: {a:?}");
+        }
+    }
+
+    /// A blank picture still has no outline, transparent or white.
+    #[test]
+    fn a_blank_picture_has_no_outline() {
+        for colour in [CLEAR, WHITE, [255, 255, 255, 100]] {
+            let e = painted(200, |_, _| colour).execute("canvas.to_sketch", &json!({})).unwrap_err().to_string();
+            assert!(e.contains("no outline found in the image"), "{colour:?}: {e}");
+        }
     }
 
     /// A white 200x100 PNG with a red disc (centre 50, 50; radius 30) holding a darker red disc

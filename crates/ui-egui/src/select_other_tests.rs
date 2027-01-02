@@ -1,6 +1,7 @@
 //! Select Other: press and hold, the viewport menu's entry, click cycling and dialog inputs; and
 //! which of overlapping sketch curves a click picks.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -30,6 +31,7 @@ fn select_other_feedback_is_local_when_the_browser_hover_expires() {
             category: super::Category::Bodies,
             hierarchy: Vec::new(),
         }],
+        sheet: None,
         total: 1,
         hovered: Some(0),
         hovered_occurrence: None,
@@ -660,6 +662,38 @@ fn holding_still_opens_the_list_while_a_navigation_mode_is_lit() {
     }
 }
 
+/// A press held still on an arrow or the angle handle of the open tool is about that handle: no
+/// list of what lies behind it, and no "Nothing to select here" (#45946). The pull works after it.
+#[test]
+fn a_press_held_still_on_a_tools_handle_lists_nothing() {
+    for (handle, pull) in [("arrow", egui::vec2(0.0, -60.0)), ("taper", egui::vec2(60.0, 0.0))] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [8, 6]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "iso"}));
+        h.app.start("solid.extrude");
+        h.settle();
+        let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("no {handle}"));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.step(&json!({"move": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        let status = h.app.status.clone();
+        h.app.synthetic.push(button(at, true));
+        h.frames(60);
+        assert!(!crate::select_other::is_open(&h.app), "{handle}: no list");
+        assert_eq!(h.app.status, status, "{handle}: no message");
+        let values = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().kind);
+        let before = values(&h);
+        let to = at + pull;
+        h.app.synthetic.push(egui::Event::PointerMoved(to));
+        h.frames(3);
+        h.app.synthetic.push(button(to, false));
+        h.frames(3);
+        assert_ne!(values(&h), before, "{handle}: pulled after the hold");
+    }
+}
+
 /// A press held still on a line keeps the line lit until the list opens, with Orbit, Pan or
 /// Zoom lit as with none: the press is not navigating yet (#8864).
 #[test]
@@ -705,7 +739,7 @@ fn a_drag_under_a_lit_navigation_mode_moves_the_view_and_opens_nothing() {
 #[test]
 fn a_preset_chord_held_still_does_not_open_the_list() {
     let (mut h, at) = two_lines();
-    h.app.preferences.nav = "maya".into();
+    h.app.preferences.navigation.nav = "maya".into();
     let (x, y) = (at[0].as_f64().unwrap_or_default(), at[1].as_f64().unwrap_or_default());
     h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y, "steps": 1, "hold": 40, "alt": true}));
     h.settle();
@@ -779,6 +813,98 @@ fn a_small_body_on_a_large_one_is_not_picked_through() {
         };
         assert!(point.x > 0.9, "at {distance} mm away the pick is behind the near face: {first:?}");
     }
+}
+
+/// What a click and `view.pick` take at the pixel of a world point.
+fn picked_at(h: &mut Harness, world: [f64; 3]) -> (Option<crate::viewport::Hit>, serde_json::Value) {
+    let at = h.at(&json!({ "world": world })).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let first = crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32)).into_iter().next();
+    let told = h.call("ui.pick", json!({"pixels": [[at[0], at[1]]], "frame": "window"}));
+    assert_eq!(told["ok"], true, "{told}");
+    (first, told["result"]["hits"][0].clone())
+}
+
+/// A long stud behind a thin panel (#37946). The slack is a share of the stud's length, 66 mm
+/// here, and the panel is 28.5 mm thick: the stud's edges and corners were picked through it.
+#[test]
+fn a_long_body_is_not_picked_through_a_thin_flat_panel() {
+    for fov in [0.0, 0.6] {
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":28.5,"width":1200,"height":5600,"body_name":"Panel"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[-145,600,45],"length":145,"width":45,"height":5510,"body_name":"Long stud"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[-145,300,45],"length":145,"width":45,"height":1000,"body_name":"Short stud"})).unwrap();
+        h.app.cam.fov = fov;
+        h.app.cam.yaw = -std::f64::consts::FRAC_PI_2;
+        h.app.cam.pitch = 0.0;
+        h.app.cam.target = Vec3::new(0.0, 600.0, 2800.0);
+        h.app.cam.distance = 9000.0;
+        h.settle();
+        // The long stud's edge halfway up, its corner, and the short stud's edge.
+        for world in [[0.0, 600.0, 2800.0], [0.0, 600.0, 45.0], [0.0, 300.0, 600.0]] {
+            let (first, told) = picked_at(&mut h, world);
+            let near_edge = world[2] == 45.0;
+            match first {
+                Some(crate::viewport::Hit::Face { body, point, .. }) => assert!(body == "Panel" && (point.x - 28.5).abs() < 1e-6, "{body} {point:?}"),
+                // The corner is close to the panel's own bottom edge on screen.
+                Some(crate::viewport::Hit::Edge { body, .. }) if near_edge => assert_eq!(body, "Panel"),
+                other => panic!("fov {fov}, {world:?}: {other:?}"),
+            }
+            assert_eq!(told["body"], "Panel", "{told}");
+            for part in ["edge", "vertex"] {
+                // Only the panel's own front edge may be named, never one behind it.
+                let x = told[part]["point"][0].as_f64();
+                assert!(x.is_none_or(|x| (x - 28.5).abs() < 1e-6), "fov {fov}, {world:?}: {told}");
+            }
+        }
+    }
+}
+
+/// An edge of the face under the pointer is picked from inside the face, also where the face is
+/// seen so steeply that its far edge lies deeper than the point under the pointer.
+#[test]
+fn the_far_edge_of_a_steeply_seen_face_is_picked_from_inside_the_face() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"corner":[-50,-50,-10],"length":100,"width":100,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.cam.fov = 0.0;
+    h.app.cam.yaw = -std::f64::consts::FRAC_PI_2;
+    h.app.cam.target = Vec3::new(-50.0, 0.0, 0.0);
+    h.app.cam.distance = 60.0;
+    for pitch in [0.3, 0.6, 1.2] {
+        h.app.cam.pitch = pitch;
+        h.settle();
+        let at = h.at(&json!({"world": [-50, 0, 0]})).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        // Three points below the edge on screen: on the top face, in front of the edge.
+        let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32 + 3.0));
+        assert!(
+            matches!(hits.first(), Some(crate::viewport::Hit::Edge { mid, .. }) if (mid.x + 50.0).abs() < 1e-6 && mid.z.abs() < 1e-6),
+            "pitch {pitch}: {:?}",
+            hits.first()
+        );
+    }
+}
+
+/// The cut face of a section hides what is behind it as a flat face does.
+#[test]
+fn a_long_body_is_not_picked_through_a_thin_cut_part() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":60,"width":1200,"height":5600,"body_name":"Panel"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[-145,600,45],"length":145,"width":45,"height":5510,"body_name":"Long stud"})).unwrap();
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}}));
+    h.app.cam.fov = 0.0;
+    h.app.cam.yaw = -std::f64::consts::FRAC_PI_2;
+    h.app.cam.pitch = 0.0;
+    h.app.cam.target = Vec3::new(0.0, 600.0, 2800.0);
+    h.app.cam.distance = 9000.0;
+    h.settle();
+    let (first, told) = picked_at(&mut h, [0.0, 600.0, 2800.0]);
+    assert!(!matches!(&first, Some(crate::viewport::Hit::Edge { .. } | crate::viewport::Hit::Vertex { .. })), "{first:?}");
+    assert_eq!(told["section_cap"], true, "{told}");
+    assert!(told["edge"].is_null() && told["vertex"].is_null(), "{told}");
 }
 
 #[test]
@@ -1151,6 +1277,80 @@ fn covered_edge() -> (Harness, egui::Pos2) {
     (h, egui::pos2(at[0] as f32, at[1] as f32))
 }
 
+/// #42042: Selection distance is how near the pointer must be to an edge or a sketch curve, and corners, points and
+/// axes follow it in proportion. The highlight under the pointer and the click agree at every setting, a change of the
+/// setting counts at once, with the pointer where it was, and of two lines in reach the nearer one is taken.
+#[test]
+fn the_selection_distance_decides_how_near_a_pick_must_be() {
+    use crate::viewport::{Hit, pick, pick_cached, projection};
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Left"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[10.5,0,0],"body_name":"Right"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let screen = |x: f64, y: f64, z: f64| proj.to_screen(cad_values::Vec3::new(x, y, z)).unwrap();
+    // Away from the model: left of the Left box, beside the middle of its side, and off its corner.
+    let (side, corner) = (screen(0.0, 5.0, 10.0), screen(0.0, 0.0, 10.0));
+    let hits = |h: &mut Harness, distance: f32, at: egui::Pos2| -> Vec<Hit> {
+        h.app.preferences.selection_distance = distance;
+        let hover = pick_cached(&mut h.app, &proj, at);
+        assert_eq!(format!("{hover:?}"), format!("{:?}", pick(&h.app, &proj, at)), "the highlight is what a click takes, at {distance}");
+        hover
+    };
+    assert_eq!(crate::prefs::Prefs::default().selection_distance, 6.0);
+    let edge = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::Edge { .. }));
+    let vertex = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::Vertex { .. }));
+    for distance in [1.0, 2.0, 6.0, 12.0, 20.0_f32] {
+        let mut off = |pixels: f32| edge(&hits(&mut h, distance, side - egui::vec2(pixels, 0.0)));
+        assert_eq!((off(distance - 0.4), off(distance + 0.4)), (true, false), "an edge at {distance} pixels");
+        // A corner reaches 7 pixels where an edge reaches 6.
+        let reach = distance * 7.0 / 6.0;
+        let mut off = |pixels: f32| vertex(&hits(&mut h, distance, corner - egui::vec2(pixels, 0.0)));
+        assert_eq!((off(reach - 0.4), off(reach + 0.4)), (true, false), "a corner at {distance} pixels");
+    }
+    // The pointer stays, the setting changes: 6 reaches the edge 5 pixels off, 2 does not.
+    let near = side - egui::vec2(5.0, 0.0);
+    assert!(edge(&hits(&mut h, 6.0, near)) && !edge(&hits(&mut h, 2.0, near)) && edge(&hits(&mut h, 6.0, near)));
+
+    // Between the two boxes, nearer the Right one: that one, however far the setting reaches.
+    let (left, right) = (screen(10.0, 5.0, 10.0), screen(10.5, 5.0, 10.0));
+    let between = left + (right - left) * 0.9;
+    for distance in [6.0, 20.0] {
+        let first = hits(&mut h, distance, between).into_iter().find(|hit| matches!(hit, Hit::Edge { .. }));
+        assert!(matches!(&first, Some(Hit::Edge { body, .. }) if body == "Right"), "{distance}: {first:?}");
+    }
+
+    // A line and a point of the open sketch: what is being edited reaches 2 further at 6, as before.
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-30,-20],[-10,-20]],"infer":false,"connect":false})).unwrap();
+    h.frames(2);
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(1);
+    assert!(crate::sketch_view::active_sketch(&h.app).is_some(), "the sketch is the one edited in the view");
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let line = proj.to_screen(cad_values::Vec3::new(-20.0, -20.0, 0.0)).unwrap();
+    let hits = |h: &mut Harness, distance: f32, at: egui::Pos2| -> Vec<Hit> {
+        h.app.preferences.selection_distance = distance;
+        pick(&h.app, &proj, at)
+    };
+    let curve = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::SketchCurve { .. }));
+    for (distance, reach) in [(1.5, 2.0), (6.0, 8.0), (12.0, 16.0_f32)] {
+        let mut off = |pixels: f32| curve(&hits(&mut h, distance, line + egui::vec2(0.0, pixels)));
+        assert_eq!((off(reach - 0.4), off(reach + 0.4)), (true, false), "a sketch line at {distance} pixels");
+    }
+
+    // The setting is kept, and one out of range is refused or, in a saved file, the usual one.
+    assert_eq!(h.call("ui.prefs", json!({"selection_distance": 3.0}))["ok"], true);
+    assert_eq!(h.app.preferences.selection_distance, 3.0);
+    for wrong in [0.0, 0.5, 21.0, -6.0] {
+        assert_eq!(h.call("ui.prefs", json!({"selection_distance": wrong}))["ok"], false, "{wrong}");
+    }
+    assert_eq!(h.app.preferences.selection_distance, 3.0);
+}
+
 #[test]
 fn hidden_edge_mode_is_scoped_and_invalidates_hover_without_pointer_motion() {
     use crate::viewport::{Hit, pick_all, pick_cached, projection};
@@ -1511,6 +1711,38 @@ fn a_face_beside_the_pointer_is_not_listed() {
     h.step(&json!({"hold": inside})).unwrap();
     let rows = labels(&h);
     assert!(rows.iter().any(|r| r.starts_with("Face ")) && rows.contains(&"Body · Block".to_string()), "{rows:?}");
+}
+
+#[test]
+fn grouped_section_rows_keep_rim_numbers_and_point_coordinates() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    for (name, z) in [("Lower", 0), ("Upper", 15)] {
+        h.app.run("component.create", json!({"name":name})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":10,"height":10,"base":[0,0,z]})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"hold":{"world":[6,-7.95,25]}})).unwrap();
+    let popup = h.app.viewport.select_other.popup.as_ref().unwrap();
+    let (display, grouped) = super::build_display_rows(&popup.rows, None, &popup.collapsed);
+    assert!(grouped);
+    let mut labels = Vec::new();
+    for row in display {
+        let super::DisplayRow::Item { row_idx, label, .. } = row else { continue };
+        match popup.rows[row_idx].sel {
+            Sel::Edge { index, .. } => assert_eq!(label, format!("Axis · Edge {}", index + 1)),
+            Sel::Vertex { point, .. } => assert!(label.ends_with(&crate::snap_wake::label(point)), "{label}"),
+            _ => continue,
+        }
+        labels.push(label);
+    }
+    for kind in ["Axis", "Center", "Point on edge"] {
+        assert!(labels.iter().any(|label| label.starts_with(kind)), "{labels:?}");
+    }
 }
 
 #[test]

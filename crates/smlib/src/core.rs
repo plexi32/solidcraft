@@ -51,10 +51,11 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{MAX_VALUE, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
-    face_flat_corners, is_manifold_solid, mass_properties, solid_count,
+    area, bounds, check, check_local, check_owned, check_owned_scoped, check_scoped, classify_next, classify_point, classify_points,
+    clearly_encloses_volume, curve_face_gap_bound, curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle,
+    is_manifold_solid, mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -177,14 +178,16 @@ pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Res
 
 /// What a call must not find from the calls before it: the same operation on the same bodies
 /// answers the same on any kernel, however much that kernel did first. (The stations it
-/// remembers; marks, identities and what is only kept to reuse memory change no answer, and a
-/// kernel holds no position in a random sequence: each sampling call draws from the start of the
-/// seed's. The certificates it finished, kept by the exact content of their inputs
+/// remembers, and that a boolean is under way: one that failed part way leaves the context saying
+/// so, and solves on a surface go by it. Marks, identities and what is only kept to reuse memory
+/// change no answer, and a kernel holds no position in a random sequence: each sampling call draws
+/// from the start of the seed's. The certificates it finished, kept by the exact content of their inputs
 /// (`certificates`, the curve analyses), are the answers running them again gives, so they
 /// stay. Tolerances and fixes are the same on every kernel.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = Default::default();
     k.upstream_ub_passed.clear();
+    k.context.set_doing_boolean(false);
 }
 
 /// A kernel kept out of use until dropped ([`crate::hold_a_kernel`]).
@@ -243,6 +246,13 @@ fn call_on<T: dump::Answer>(
         log::warn!(target: "smlib", "{call}: refused, {MOST_RUNNING} kernel calls are still running");
         return Err(Error::Solidcore(format!("{call}: {MOST_RUNNING} kernel calls are still running")));
     };
+    // Work on memos of its own (`solidcore_ops::session::with_memos_of_its_own`) runs on a new kernel
+    // with those, as the session's calls do, and the pool's goes back to it unused below.
+    let pooled = solidcore_ops::session::memos_of_its_own().map(|own| {
+        let mut alone = fresh();
+        alone.share_memos(&own);
+        std::mem::replace(&mut k, alone)
+    });
     start_clean(&mut k);
     k.cancel = stop.clone();
     // "Certify geometry" as this thread's work names it (`crate::certifying`)
@@ -285,7 +295,7 @@ fn call_on<T: dump::Answer>(
     // No result either, even one solidcore finished first: the caller never has to ask whether
     // it came in time (as solidcore-ops' session answers).
     if stop.is_some_and(|s| s.is_cancelled()) {
-        put_kernel(None);
+        put_kernel(pooled);
         return match r {
             Err(Error::Internal(e)) => Err(Error::Internal(e)),
             _ => Err(Error::Cancelled(call)),
@@ -303,7 +313,7 @@ fn call_on<T: dump::Answer>(
         dump::failed(&k, call, &why, inputs);
     }
     k.cancel = None;
-    put_kernel(Some(k));
+    put_kernel(Some(pooled.unwrap_or(k)));
     r
 }
 
@@ -396,7 +406,7 @@ pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, hei
     call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
+/// A torus about +Z, both radii positive ([`solidcore_ops::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
     call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
 }
@@ -450,6 +460,23 @@ mod tests {
         assert!(make_box([0.0; 3], [1.0, -1.0, 1.0]).is_err());
         let b = make_box([0.0; 3], [1.0; 3]).unwrap();
         assert!(volume(&b, f64::INFINITY).is_err());
+    }
+
+    /// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+    /// next call on that kernel starts without it.
+    #[test]
+    fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+        for _ in 0..20 {
+            let failed: Result<()> = run("fails", |k| {
+                k.context.set_doing_boolean(true);
+                let stopped = CancelToken::new();
+                stopped.cancel();
+                k.cancel = Some(stopped);
+                k.check_cancelled("failed part way")
+            });
+            assert!(failed.is_err());
+            assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+        }
     }
 
     #[test]

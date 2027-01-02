@@ -139,21 +139,20 @@ pub(crate) fn arrays_with_bare_uses(brep: &b::Brep, bare: &HashSet<(u32, u32, u3
 }
 
 /// Each runtime shell of a region, as the positions in its `shells` of the record shells it is
-/// made of. Each record shell is one, except on the empty side of solids that touch each other:
-/// SMLib keeps the space round them as one runtime shell, so the record shells `joined` pairs
+/// made of. Each record shell is one, except on the empty side of solids that touch each other
+/// and on the material side of cavities that do: SMLib keeps the space round the solids, or the
+/// material round the cavities, as one runtime shell, so the record shells `joined` pairs
 /// (see [`touching`]) are one there. In the order of each one's first record shell, so a bounded
 /// region's outer shell stays first.
-fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<Vec<usize>> {
+fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32, bool)]) -> Vec<Vec<usize>> {
     let mut label: Vec<usize> = (0..shells.len()).collect();
-    if !material {
-        for &(s, t) in joined {
-            let (Some(p), Some(q)) = (shells.iter().position(|&x| x == s), shells.iter().position(|&x| x == t)) else { continue };
-            let (Some(&lp), Some(&lq)) = (label.get(p), label.get(q)) else { continue };
-            let (keep, gone) = (lp.min(lq), lp.max(lq));
-            for l in &mut label {
-                if *l == gone {
-                    *l = keep;
-                }
+    for &(s, t, _) in joined.iter().filter(|j| j.2 == material) {
+        let (Some(p), Some(q)) = (shells.iter().position(|&x| x == s), shells.iter().position(|&x| x == t)) else { continue };
+        let (Some(&lp), Some(&lq)) = (label.get(p), label.get(q)) else { continue };
+        let (keep, gone) = (lp.min(lq), lp.max(lq));
+        for l in &mut label {
+            if *l == gone {
+                *l = keep;
             }
         }
     }
@@ -191,8 +190,8 @@ fn is_round_shaft(body: &b::Brep) -> bool {
 
 /// The flat arrays; `analytic`: a plane on any axes goes as SMLib's plane (else, off unit
 /// orthogonal axes, as the bilinear patch it is). The uses in `bare` go without UV trims. The
-/// shells `joined` pairs are one runtime shell on their empty side ([`runtime_shells`]).
-fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32)]) -> R<Arrays> {
+/// shells `joined` pairs are one runtime shell on the side it says ([`runtime_shells`]).
+fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32, bool)]) -> R<Arrays> {
     let mut a = Arrays {
         backward: solidcore_ops::backward_sheet_faces(brep),
         preserve_thread_cylinders: brep.faces.iter().any(|face| matches!(face.surface, b::Surface::Sweep { .. })),
@@ -752,6 +751,7 @@ fn curve(a: &mut Arrays, c: &b::Curve) -> R<()> {
             a.r3(flat::EDGE_CIRCLE_CENTER, frame.origin);
             a.r3(flat::EDGE_CIRCLE_AXIS, z_axis(frame));
             a.r3(flat::EDGE_CIRCLE_REF_DIRECTION, frame.x_axis);
+            a.r3(flat::EDGE_CIRCLE_Y_AXIS, frame.y_axis);
             a.r(flat::EDGE_CIRCLE_RADIUS).push(*radius);
         }
         b::Curve::Ellipse { frame, radii } => {
@@ -759,6 +759,7 @@ fn curve(a: &mut Arrays, c: &b::Curve) -> R<()> {
             a.r3(flat::EDGE_ELLIPSE_CENTER, frame.origin);
             a.r3(flat::EDGE_ELLIPSE_AXIS, z_axis(frame));
             a.r3(flat::EDGE_ELLIPSE_REF_DIRECTION, frame.x_axis);
+            a.r3(flat::EDGE_ELLIPSE_Y_AXIS, frame.y_axis);
             a.r(flat::EDGE_ELLIPSE_X_RADIUS).push(radii[0]);
             a.r(flat::EDGE_ELLIPSE_Y_RADIUS).push(radii[1]);
         }
@@ -863,15 +864,16 @@ impl crate::Brep {
     }
 
     fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
-        Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
+        let (body, proven, written_cylinders) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
+        Ok(Self { enclosing_shell_order_proven: proven, written_cylinders, ..Self::made_core(body) })
     }
 
     /// Rebuild only the canonical record of a body whose enclosing shells were checked.
     pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::Result<Self> {
         let arrays = arrays(record, true).map_err(crate::Error::Record)?;
-        let (body, proven) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
-        let rebuilt = Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
+        let (body, proven, written_cylinders) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
+        let rebuilt =
+            Self { enclosing_shell_order_proven: proven, written_cylinders, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
         crate::trace::imported(&rebuilt, record, true, false);
         rebuilt
     }
@@ -923,6 +925,14 @@ impl crate::Brep {
     /// or [`crate::Brep::from_record_enclosing_first`]).
     pub fn enclosing_shell_order_proven(&self) -> bool {
         self.enclosing_shell_order_proven
+    }
+
+    /// Whether a face of this body, imported from a record, was read on the cylinder its record
+    /// writes where the one SMLib's test finds in its NURBS form differs by rounding (far from the
+    /// origin, #29904): an operation that fails on it may build with the body read again on the
+    /// found ones (`solidcore_ops::session::settling_cylinders`, #38997).
+    pub fn reads_written_cylinders(&self) -> bool {
+        self.written_cylinders
     }
 
     /// [`crate::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids

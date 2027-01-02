@@ -1136,6 +1136,25 @@ fn a_refused_hole_names_the_value_at_fault() {
         let e = refused(p.clone());
         assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{p}: {e}");
     }
+    // A blank clearance sizes nothing, so the size is missing; beside a thread it is still refused.
+    let e = refused(json!({"clearance": " "}));
+    assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)") && !e.contains("no clearance hole"), "{e}");
+    let e = refused(json!({"clearance": " ", "thread": "M6"}));
+    assert!(e.contains("no clearance hole"), "{e}");
+    // A thread that is not text is named before the guards that say `thread` is missing, unless a
+    // diameter or clearance sizes the hole (then it is left alone, as before).
+    for extra in [json!({"modeled": true}), json!({"hand": "left"}), json!({"thread_class": "6H"}), json!({"clearance": " "})] {
+        let mut p = json!({"thread": 6});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        let e = refused(p.clone());
+        assert!(e.contains("`thread` must be text, such as \"M6\"") && !e.contains("needs"), "{p}: {e}");
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]})).unwrap();
+    let sized = json!({"position": [0, 0, 10], "diameter": 3, "thread": 6});
+    s.execute("solid.hole", &sized).unwrap_or_else(|e| panic!("a hole sized by diameter was refused for its stray thread: {e}"));
 }
 
 // ---- the run-on above the entry face (#10695) ----------------------------------------------
@@ -1332,6 +1351,61 @@ fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
     }
 }
 
+/// A hole that ends where its axis meets a slanted exit face (To Object on that face, or a depth of
+/// the material there) goes right through it: the whole bore is taken out, with no wedge left across
+/// the exit, and a body standing beyond the face is not cut.
+#[test]
+fn a_hole_to_a_slanted_exit_face_leaves_no_wedge_across_it() {
+    // The exit face is y = 15 + slope * (x - 20); the hole drills +Y at x = 20.
+    for slope in [0.25, 1.0] {
+        for extent in [json!({"to": [20, 15, 15]}), json!({"depth": 15}), json!({"depth": 15, "tip_angle": "118 deg"})] {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
+            let outline = json!([[10, 0], [30, 0], [30, 15.0 + 10.0 * slope], [10, 15.0 - 10.0 * slope]]);
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true})).unwrap();
+            run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
+            // A block the axis reaches 1 mm past the whole bore's exit.
+            let near = 15.0 + 3.0 * slope + 1.0;
+            run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [15, near, 10], "operation": "new"})).unwrap();
+            let (before, _) = measure(&mut s).unwrap();
+            let mut p = json!({"position": [20, 0, 15], "diameter": 6});
+            for (key, value) in extent.as_object().unwrap() {
+                p[key.as_str()] = value.clone();
+            }
+            run(&mut s, "solid.hole", p).unwrap();
+            let (after, _) = measure(&mut s).unwrap();
+            // A cylinder cut off by a slanted plane holds its axis's length times its section.
+            let want = cyl(3.0, 15.0);
+            assert!((before - after - want).abs() < 1e-3, "slope {slope}, {extent}: {} taken, want {want}", before - after);
+            assert!(!solid_at(&s, Vec3::new(22.5, 15.0 + 2.0 * slope, 15.0)), "slope {slope}, {extent}: a wedge across the exit");
+        }
+    }
+}
+
+/// A flange just past a slanted exit face, nearer than the face rises across the bore, is not the
+/// hole's to cut: the longer run past the face is not taken there.
+#[test]
+fn a_hole_to_a_slanted_exit_face_keeps_a_flange_just_past_it() {
+    for (extent, flange) in [(json!({"to": [20, 15, 15]}), "join"), (json!({"depth": 15}), "join"), (json!({"depth": 15}), "new")] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
+        // The exit face is y = x - 5; the hole drills +Y at x = 20.
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [30, 0], [30, 25], [10, 5]], "closed": true})).unwrap();
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
+        // A flange 1 mm past the exit at the axis: joined to the part beside the bore, or a body of its own.
+        if flange == "join" {
+            run(&mut s, "solid.box", json!({"length": 3, "width": 9, "height": 3, "corner": [14, 8, 5], "operation": "join"})).unwrap();
+        }
+        run(&mut s, "solid.box", json!({"length": 12, "width": 1, "height": 20, "corner": [14, 16, 5], "operation": flange})).unwrap();
+        let mut p = json!({"position": [20, 0, 15], "diameter": 6});
+        for (key, value) in extent.as_object().unwrap() {
+            p[key.as_str()] = value.clone();
+        }
+        run(&mut s, "solid.hole", p).unwrap();
+        assert!(solid_at(&s, Vec3::new(18.0, 16.5, 15.0)), "{extent}, {flange}: the flange past the exit is drilled");
+    }
+}
+
 /// #17908: a far seat goes where the hole comes out for the last time along its axis: through two
 /// plates with a gap between them, on the lower plate's underside, not the upper plate's.
 #[test]
@@ -1439,6 +1513,71 @@ fn a_far_seat_comes_out_of_the_bodies_the_hole_cuts() {
     run(&mut s, "solid.hole", p).unwrap();
     assert!(!solid_at(&s, Vec3::new(25.5, 20.0, 15.2)), "the upper plate's underside is countersunk");
     assert!((body_volume(&mut s, "Lower") - lower).abs() < 1e-6, "the lower plate is left whole");
+}
+
+/// A hole centred on the seam of two butted plates, or on an edge or a corner of one plate, has its
+/// axis inside no body, and still comes out of them: it takes a far seat, with a counterbore of its
+/// own or not, through all or to a depth of the plate's thickness, and a bridged counterbore. They
+/// were refused as a hole that does not come out, and as layers that do not fit.
+#[test]
+fn a_hole_on_a_seam_or_an_edge_takes_a_far_seat_and_a_bridge() {
+    let far = json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3});
+    // The share of the hole that lies in the plates.
+    for (at, seam, share) in [([30, 20, 10], true, 1.0), ([30, 0, 10], true, 0.5), ([0, 20, 10], false, 0.5), ([0, 0, 10], false, 0.25)] {
+        for (kind, want) in [
+            (json!({"far": far}), cyl(5.0, 3.0) + cyl(3.0, 7.0)),
+            (json!({"far": far, "depth": 10}), cyl(5.0, 3.0) + cyl(3.0, 7.0)),
+            (json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3, "far": "same"}), cyl(5.0, 6.0) + cyl(3.0, 4.0)),
+        ] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Left"})).unwrap();
+            if seam {
+                let right = json!({"length": 30, "width": 40, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Right"});
+                run(&mut s, "solid.box", right).unwrap();
+            }
+            let (before, _) = measure(&mut s).unwrap();
+            let mut p = json!({"position": at, "direction": [0, 0, -1], "diameter": 6});
+            p.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+            run(&mut s, "solid.hole", p).unwrap();
+            let (after, _) = measure(&mut s).unwrap();
+            assert!((before - after - share * want).abs() < 1e-3, "{at:?} {kind}: {} taken, want {}", before - after, share * want);
+        }
+        // Two 0.2 mm layers under a 3 mm counterbore fit in the 10 mm plate, and not under 9.8 mm.
+        for (cb_depth, fits) in [(3.0, true), (9.8, false)] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Left"})).unwrap();
+            if seam {
+                let right = json!({"length": 30, "width": 40, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": "Right"});
+                run(&mut s, "solid.box", right).unwrap();
+            }
+            let p = json!({"position": at, "direction": [0, 0, -1], "diameter": 6, "type": "counterbore", "cb_diameter": 10, "cb_depth": cb_depth, "bridge": 0.2});
+            match run(&mut s, "solid.hole", p) {
+                Ok(_) => assert!(fits, "{at:?}: layers under a {cb_depth} mm counterbore are taken"),
+                Err(e) => assert!(!fits && e.contains("bridge layers"), "{at:?}, {cb_depth} mm: {e}"),
+            }
+        }
+    }
+}
+
+/// Two plates, one 10 mm under the other, the axis on a side of the upper one. A hole that ends in
+/// the lower plate does not come out of the part, though it leaves the upper one; and bridge layers
+/// in the gap, under a counterbore through the upper plate, have nothing to hold them.
+#[test]
+fn a_hole_on_an_edge_that_goes_on_into_another_plate_is_refused_a_far_seat_and_a_loose_bridge() {
+    let seat = json!({"depth": 25, "far": {"type": "counterbore", "cb_diameter": 10, "cb_depth": 3}});
+    let bridged = json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 19.6, "bridge": 0.2});
+    // Where the lower plate starts along X: the axis is inside it, or on its side too.
+    for (lower, hole, why) in [(-15, &seat, "far-side seat"), (0, &seat, "far-side seat"), (0, &bridged, "bridge layers")] {
+        let mut s = crate::session();
+        for (x, z, name) in [(0, 20, "Upper"), (lower, 0, "Lower")] {
+            let plate = json!({"length": 30, "width": 40, "height": 10, "corner": [x, 0, z], "operation": "new", "body_name": name});
+            run(&mut s, "solid.box", plate).unwrap();
+        }
+        let mut p = json!({"position": [0, 20, 30], "direction": [0, 0, -1], "diameter": 6});
+        p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+        let e = run(&mut s, "solid.hole", p).unwrap_err();
+        assert!(e.contains(why), "{lower} {hole}: {e}");
+    }
 }
 
 /// #17908: a patterned hole with a far seat whose copy misses the part is a miss, as it is

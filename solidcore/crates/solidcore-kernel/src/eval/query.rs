@@ -1,6 +1,7 @@
 //! Exact queries on a B-rep record: points and tangents along its edges, how far a point is from
-//! an edge, where a point lies on its faces and which way they face there, and which faces a ray
-//! meets. Every answer comes from the record's own curves, surfaces and pcurves in the kernel's
+//! an edge, where a point lies on its faces and which way they face there, which face an edge
+//! carries on past in a direction and which holds the most of one, and which faces a ray meets.
+//! Every answer comes from the record's own curves, surfaces and pcurves in the kernel's
 //! evaluation types ([`Curve`], [`Surface`], [`Curve2`]); nothing here meshes the body. Build a
 //! [`Query`] once per record: it keeps each curve and surface ready to evaluate.
 //!
@@ -37,6 +38,10 @@ use crate::math::{Vec2, Vec3};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::prism::profile::{Loop2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
+mod face_width;
+
+pub use face_width::{strip_length, FaceWidth};
+
 /// Most pieces an edge is cut into by [`Query::edge_points`].
 const MAX_EDGE_POINTS: usize = 4096;
 /// Most halvings of one piece of an edge in [`Query::edge_points`].
@@ -60,6 +65,9 @@ const MAX_COORDINATE: f64 = 1e12;
 const AXIAL_NEAR: f64 = 1e-6;
 /// Sample intervals along a curved edge when classifying its dihedral turn.
 const SHARP_EDGE_SAMPLES: usize = 16;
+
+/// Grid steps to a knot span when looking for a fold ([`Query::face_folds`]).
+const FOLD_STEPS: u32 = 4;
 
 /// Manifold setup for an edge whose two adjacent faces' dihedral turn is read.
 struct SharpEdgePair {
@@ -90,6 +98,27 @@ pub struct AxialExtent {
     /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
     /// subdivision budget).
     pub within_tolerance: bool,
+}
+
+/// The face an edge carries on past in a direction ([`Query::face_past_edge`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacePast {
+    /// Into the record's faces.
+    pub face: usize,
+    /// Whether the face's loop runs along the edge.
+    pub forward: bool,
+    /// The length of the direction's part in the face's tangent plane there.
+    pub held: f64,
+}
+
+/// The face of an edge whose tangent plane holds the most of a direction
+/// ([`Query::face_holding`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceHolding {
+    /// Into the record's faces.
+    pub face: usize,
+    /// The length of the direction's part in the face's tangent plane there.
+    pub held: f64,
 }
 
 /// A homogeneous control point `[x w, y w, z w, w]`.
@@ -173,6 +202,11 @@ pub struct Query {
     trims: Vec<OnceCell<Option<Vec<Pieces>>>>,
     /// Each edge's Bézier pieces in space ([`Query::edge_form`]), read when first asked for.
     forms: Vec<OnceCell<Option<Pieces>>>,
+    /// Each face's box in space ([`Query::may_lie_on`]), read when first asked for.
+    boxes: Vec<OnceCell<Option<(Vec3, Vec3)>>>,
+    /// How many faces [`Query::faces_at`] has projected a point onto.
+    #[cfg(test)]
+    projected: std::cell::Cell<usize>,
 }
 
 impl Query {
@@ -191,12 +225,16 @@ impl Query {
             .collect();
         let trims = record.faces.iter().map(|_| OnceCell::new()).collect();
         let forms = record.edges.iter().map(|_| OnceCell::new()).collect();
+        let boxes = record.faces.iter().map(|_| OnceCell::new()).collect();
         Query {
             record,
             curves,
             surfaces,
             trims,
             forms,
+            boxes,
+            #[cfg(test)]
+            projected: std::cell::Cell::new(0),
         }
     }
 
@@ -288,10 +326,32 @@ impl Query {
     #[must_use]
     pub fn edge_closest_point(&self, e: usize, p: Vec3, sag: f64) -> Option<(f64, Vec3)> {
         let points = self.edge_points(e, sag)?;
+        self.edge_closest_point_from(e, points, p)
+    }
+
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] taken
+    /// once by a caller measuring many points from one edge: the same answer, bit for bit.
+    #[must_use]
+    pub fn edge_distance_from(
+        &self,
+        e: usize,
+        points: impl IntoIterator<Item = (f64, Vec3)>,
+        p: Vec3,
+    ) -> Option<f64> {
+        self.edge_closest_point_from(e, points, p).map(|(d, _)| d)
+    }
+
+    #[must_use]
+    fn edge_closest_point_from(
+        &self,
+        e: usize,
+        points: impl IntoIterator<Item = (f64, Vec3)>,
+        p: Vec3,
+    ) -> Option<(f64, Vec3)> {
         let [t0, t1] = self.edge_interval(e)?;
         let (mut t, mut best, mut best_q) = points
-            .iter()
-            .map(|(t, q)| (*t, q.dist(p), *q))
+            .into_iter()
+            .map(|(t, q)| (t, q.dist(p), q))
             .min_by(|x, y| x.1.total_cmp(&y.1))?;
         for _ in 0..MAX_NEWTON {
             let Some((q, d)) = self.edge_at(e, t) else {
@@ -356,13 +416,144 @@ impl Query {
     /// turned where the face's shell uses the face against it.
     #[must_use]
     pub fn face_normal(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
-        let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
-        let n = su.cross(sv).normalized()?;
+        let n = self.surfaces.get(f)?.as_ref()?.natural_normal(uv)?;
         Some(if self.record.faces.get(f)?.forward? {
             n
         } else {
             -n
         })
+    }
+
+    /// Of the faces edge `e` bounds, once per use, the one whose direction past the edge at its
+    /// parameter `t` runs most along `leave`. A face's direction past its edge lies in its tangent
+    /// plane, square to the edge and away from the face: its loops run counter-clockwise about
+    /// its natural normal, so that is the loop's direction along the edge crossed with the
+    /// natural normal. `None` where the edge or none of its faces can be evaluated there.
+    #[must_use]
+    pub fn face_past_edge(&self, e: usize, t: f64, leave: Vec3, accept: f64) -> Option<FacePast> {
+        let (point, tangent) = self.edge_at(e, t)?;
+        let mut seen = BTreeSet::new();
+        let mut best: Option<(f64, FacePast)> = None;
+        for &f in &self.record.edges.get(e)?.faces {
+            if !seen.insert(f) {
+                continue;
+            }
+            let Some(n) = self.natural_normal_near(f, point, accept) else {
+                continue;
+            };
+            let Some(face) = self.record.faces.get(f) else {
+                continue;
+            };
+            let uses = face.loops.iter().flat_map(|l| match l {
+                Loop::Edges(uses) => uses.as_slice(),
+                Loop::Vertex(_) => &[],
+            });
+            for u in uses.filter(|u| u.edge == e) {
+                let along = if u.forward { tangent } else { -tangent };
+                let Some(past) = along.cross(n).normalized() else {
+                    continue;
+                };
+                let score = past.dot(leave);
+                if best.is_none_or(|(b, _)| score > b) {
+                    let held = n.cross(leave).len();
+                    best = Some((
+                        score,
+                        FacePast {
+                            face: f,
+                            forward: u.forward,
+                            held,
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, past)| past)
+    }
+
+    /// Of the faces edge `e` bounds, the one whose tangent plane at the edge's point at its
+    /// parameter `t` holds the most of the unit direction `dir`, with how much it holds. `None`
+    /// where the edge or none of its faces can be evaluated there.
+    #[must_use]
+    pub fn face_holding(&self, e: usize, t: f64, dir: Vec3, accept: f64) -> Option<FaceHolding> {
+        let (point, _) = self.edge_at(e, t)?;
+        let mut best: Option<FaceHolding> = None;
+        for &f in &self.record.edges.get(e)?.faces {
+            let Some(n) = self.natural_normal_near(f, point, accept) else {
+                continue;
+            };
+            let held = n.cross(dir).len();
+            if best.is_none_or(|b| held > b.held) {
+                best = Some(FaceHolding { face: f, held });
+            }
+        }
+        best
+    }
+
+    /// Face `f`'s natural unit normal (`su × sv`) where its surface passes within `accept` of
+    /// `p`.
+    fn natural_normal_near(&self, f: usize, p: Vec3, accept: f64) -> Option<Vec3> {
+        let uv = self.face_uv(f, p, accept)?;
+        let (_, su, sv) = self.surfaces.get(f)?.as_ref()?.derivs(uv[0], uv[1])?;
+        su.cross(sv).normalized()
+    }
+
+    /// Whether face `f`'s surface folds back on itself: whether its natural normal turns by more
+    /// than a right angle between neighbours of a grid with [`FOLD_STEPS`] steps to each knot
+    /// span of the modelled rectangle. A point where the partials run parallel has no normal and
+    /// is passed over. A surface without knots does not fold. `None` where the surface could not
+    /// be read.
+    #[must_use]
+    pub fn face_folds(&self, f: usize) -> Option<bool> {
+        let s = self.surfaces.get(f)?.as_ref()?;
+        let face = self.record.faces.get(f)?;
+        let (Surface::Spline {
+            u_knots, v_knots, ..
+        }
+        | Surface::RationalSpline {
+            u_knots, v_knots, ..
+        }) = face.parameters.as_ref()?
+        else {
+            return Some(false);
+        };
+        let [us, vs] = face.domain;
+        let (us, vs) = (span_grid(u_knots, us), span_grid(v_knots, vs));
+        let mut across: Vec<Option<Vec3>> = vec![None; vs.len()];
+        for &u in &us {
+            let mut along: Option<Vec3> = None;
+            for (&v, before) in vs.iter().zip(&mut across) {
+                let (_, su, sv) = s.derivs(u, v)?;
+                let Some(n) = su.cross(sv).normalized() else {
+                    continue;
+                };
+                if [along, *before].iter().flatten().any(|m| m.dot(n) < 0.0) {
+                    return Some(true);
+                }
+                (along, *before) = (Some(n), Some(n));
+            }
+        }
+        Some(false)
+    }
+
+    /// The foot of `p` on face `f`'s parameter surface, sought from `near`: its parameters and
+    /// how far `p` lies from it. The surface's own projection (closed form on a plane or an
+    /// analytic surface; else Gauss–Newton from `near`, then from the surface's starts), taken
+    /// however far `p` lies. `None` where it does not settle. Whether the foot lies inside the
+    /// face is [`Query::face_holds_uv`]'s to say.
+    #[must_use]
+    pub fn face_foot(&self, f: usize, p: Vec3, near: [f64; 2]) -> Option<([f64; 2], f64)> {
+        let s = self.surfaces.get(f)?.as_ref()?;
+        let uv = s.project(p, Some(near), f64::INFINITY)?;
+        let q = s.point(uv)?;
+        let d = q.dist(p);
+        d.is_finite().then_some((uv, d))
+    }
+
+    /// Whether face `f` holds its parameters `uv`: inside its loops by the exact even–odd rule on
+    /// its pcurves' Bézier pieces (the private `inside`). `None` where that rule does not answer
+    /// (`uv` on a loop or within rounding of one) and where a pcurve can't be read so.
+    #[must_use]
+    pub fn face_holds_uv(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        self.inside(f, uv)
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops
@@ -424,12 +615,27 @@ impl Query {
         }
     }
 
+    /// Whether `p` may lie within `accept` mm of face `f`'s parameter surface. A "no" is a proof:
+    /// [`Query::face_uv`] finds only points of that surface inside its own parameter range, the
+    /// whole of it lies in the box of its control points ([`enclosing_box`]), and `p` is further
+    /// than `accept` from that box. A surface with no such box may hold any point.
+    fn may_lie_on(&self, f: usize, p: Vec3, accept: f64) -> bool {
+        let bounds = self.boxes.get(f).and_then(|cell| {
+            *cell.get_or_init(|| enclosing_box(self.record.faces.get(f)?.parameters.as_ref()?))
+        });
+        bounds.is_none_or(|(lo, hi)| !outside_box(p, lo, hi, accept))
+    }
+
     /// The faces `p` lies on (see [`Query::face_contains`]), nearest first, each with how far
-    /// `p` is from it.
+    /// `p` is from it. `p` is projected only onto the faces whose box it is near
+    /// ([`Query::may_lie_on`]): a projection is a search of the whole surface.
     #[must_use]
     pub fn faces_at(&self, p: Vec3, accept: f64) -> Vec<(f64, usize)> {
         let mut out: Vec<(f64, usize)> = (0..self.record.faces.len())
+            .filter(|f| self.may_lie_on(*f, p, accept))
             .filter_map(|f| {
+                #[cfg(test)]
+                self.projected.set(self.projected.get() + 1);
                 let uv = self.face_uv(f, p, accept)?;
                 let q = self.surfaces.get(f)?.as_ref()?.point(uv)?;
                 (self.inside(f, uv) == Some(true) || self.on_loops(f, p, accept))
@@ -1749,6 +1955,21 @@ fn point_of(h: Hom) -> Option<Vec3> {
     (h[3].abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
 }
 
+/// The parameters from `a` to `b` with [`FOLD_STEPS`] even steps to each span of `knots`.
+fn span_grid(knots: &[f64], [a, b]: [f64; 2]) -> Vec<f64> {
+    let mut ends = vec![a];
+    ends.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
+    ends.push(b);
+    ends.dedup();
+    let mut grid = vec![a];
+    for (lo, hi) in ends.iter().zip(ends.iter().skip(1)) {
+        for k in 1..=FOLD_STEPS {
+            grid.push(lo + (hi - lo) * f64::from(k) / f64::from(FOLD_STEPS));
+        }
+    }
+    grid
+}
+
 /// Height of `p` along unit `axis` from `origin`, when finite.
 fn axial_height(p: Vec3, origin: Vec3, axis: Vec3) -> Option<f64> {
     if !p.is_finite() {
@@ -1986,16 +2207,20 @@ fn bezier_axial_extent(
     Some(within_tolerance)
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+/// Where the foot of `p` falls on the segment from `a` to `b`: 0 at `a`, 1 at `b`.
+fn foot_on_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     let ab = b - a;
     let l2 = ab.len2();
-    let t = if l2 > 0.0 {
+    if l2 > 0.0 {
         ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    p.dist(a + ab * t)
+    }
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    p.dist(a + (b - a) * foot_on_segment(p, a, b))
 }
 
 /// A Bézier piece `c` of a pcurve (homogeneous, its weights above 0) as a segment of a planar
@@ -2061,8 +2286,8 @@ fn planar(c: &[Hom], p: Vec2) -> Option<Seg2> {
 /// to one side, and with one change of sign it crosses the line once (variation diminishing), on
 /// the side of `p` its hull lies on when all of the hull lies on one side. Anything else is
 /// halved, at most [`MAX_HALVINGS`] deep: `None` where that does not settle it (`p` on the piece,
-/// to rounding).
-fn ray_crossings(ctrl: &[Hom], p: Vec2) -> Option<usize> {
+/// to rounding). Also the even–odd rule of `query::loop_nesting` on planar pieces (`z` unread).
+pub fn ray_crossings(ctrl: &[Hom], p: Vec2) -> Option<usize> {
     let mut count = 0usize;
     let mut todo = vec![(ctrl.to_vec(), MAX_HALVINGS)];
     while let Some((c, depth)) = todo.pop() {
@@ -2198,11 +2423,17 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// Whether `p` lies outside the box `lo`..`hi` grown by `accept` and 1e-8 of the box's size (as
-/// [`ray_reaches_box`] grows it, so rounding never puts a point of the box outside it).
+/// Whether `p` lies outside the box `lo`..`hi` grown by `accept`, 1e-8 of the box's size and 1e-12
+/// of the largest coordinate, so rounding never puts a point of the box outside it: far from the
+/// origin a control point dropped from its weight and the evaluated surface differ by units in the
+/// last place of the coordinate, whatever the box's size.
 fn outside_box(p: Vec3, lo: Vec3, hi: Vec3, accept: f64) -> bool {
     let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
-    let pad = accept.abs() + size * 1e-8;
+    let far = [lo, hi, p]
+        .iter()
+        .flat_map(|v| [v.x, v.y, v.z])
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    let pad = accept.abs() + size * 1e-8 + far * 1e-12;
     p.x < lo.x - pad
         || p.x > hi.x + pad
         || p.y < lo.y - pad
@@ -2454,6 +2685,142 @@ mod tests {
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
 
+    /// `n` walls standing on a zigzag along x (pitch 1, 1 deep), 10 high and leaning 0.3 along y at
+    /// one top corner, so none is flat; every second one is used against its natural normal. With
+    /// each wall's middle and the way the zigzag runs there.
+    fn zigzag_walls(n: usize) -> (Query, Vec<(Vec3, Vec3)>) {
+        let at = |i: usize| (i as f64, (i % 2) as f64);
+        let side = |from: [f64; 2], to: [f64; 2]| super::Use {
+            edge: 0,
+            forward: true,
+            pcurve: super::Curve2::Spline {
+                knots: vec![0., 0., 1., 1.],
+                points: vec![from, to],
+            },
+        };
+        let mut faces = Vec::new();
+        let mut middles = Vec::new();
+        for i in 0..n {
+            let ((x0, y0), (x1, y1)) = (at(i), at(i + 1));
+            faces.push(Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[x0, y0, 0.], [x0, y0, 10.]],
+                        vec![[x1, y1, 0.], [x1, y1 + 0.3, 10.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(i % 2 == 0),
+                loops: vec![super::Loop::Edges(vec![
+                    side([0., 0.], [1., 0.]),
+                    side([1., 0.], [1., 1.]),
+                    side([1., 1.], [0., 1.]),
+                    side([0., 1.], [0., 0.]),
+                ])],
+            });
+            // The mean of the four corners: a bilinear wall's point at (1/2, 1/2).
+            let middle = Vec3::new(0.5 * (x0 + x1), 0.5 * (y0 + y1) + 0.075, 5.);
+            middles.push((middle, Vec3::new(x1 - x0, y1 - y0, 0.)));
+        }
+        let edges = vec![super::Edge {
+            curve: None,
+            interval: [0., 1.],
+            faces: Vec::new(),
+        }];
+        (Query::new(Record { edges, faces }), middles)
+    }
+
+    /// Which walls face against the curve they stand on is read with work in step with the number
+    /// of walls: a wall's middle is near the boxes of that wall and at most its two neighbours, so
+    /// `n` middles are projected onto at most 3 n walls, not n². Every second wall is turned, and
+    /// those are the ones found.
+    #[test]
+    fn faces_against_many_walls_projects_onto_the_walls_near_each_sample() {
+        for n in [40, 80] {
+            let (q, middles) = zigzag_walls(n);
+            let against = q.faces_against(Vec3::Z, &middles, 1e-6);
+            assert_eq!(against, (1..n).step_by(2).collect::<Vec<_>>());
+            let projected = q.projected.get();
+            assert!((n..=3 * n).contains(&projected), "{n} walls: {projected}");
+        }
+    }
+
+    /// Far from the origin the box of a weighted wall and the wall's evaluated points round apart: at
+    /// 1e10 mm a unit in the last place is 2e-6 mm. A face that holds a point near the tolerance is
+    /// still found there.
+    #[test]
+    fn a_face_far_from_the_origin_is_found_at_every_point_it_holds() {
+        let accept = 4e-6;
+        let (near, _) = zigzag_walls(1);
+        let mut held = 0;
+        for i in 0..40 {
+            let x = 1e10 + 0.37 * f64::from(i);
+            let row = |y: f64, w: f64| vec![[x * w, y * w, 0., w], [x * w, y * w, 10. * w, w]];
+            let mut record = near.record().clone();
+            record.faces[0].parameters = Some(Surface::RationalSpline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                homogeneous: vec![row(0., 0.7), row(1., 1.3)],
+            });
+            let q = Query::new(record);
+            for uv in [[0.3, 0.4], [0.5, 0.5], [0.8, 0.7]] {
+                let on = q.face_point(0, uv).unwrap();
+                for off in [-1., -0.9, -0.5, 0., 0.5, 0.9, 1.] {
+                    let p = on + Vec3::X * (off * accept);
+                    if q.face_contains(0, p, accept) {
+                        held += 1;
+                        assert_eq!(q.faces_at(p, accept).len(), 1, "x {x} uv {uv:?} off {off}");
+                    }
+                }
+            }
+        }
+        assert!(held > 400, "{held}");
+    }
+
+    /// The faces found at a point are those that hold it when every face is asked, with the point
+    /// on a wall, off it by less than the tolerance, off it by more, and far away. The last wall
+    /// stands in the plane y = 0 with a box of no thickness: only the tolerance decides there.
+    #[test]
+    fn faces_at_a_point_are_those_that_hold_it_when_every_face_is_asked() {
+        let (q, middles) = zigzag_walls(9);
+        let mut record = q.record().clone();
+        let mut flat = record.faces[0].clone();
+        flat.parameters = Some(Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[20., 0., 0.], [20., 0., 10.]],
+                vec![[21., 0., 0.], [21., 0., 10.]],
+            ],
+        });
+        record.faces.push(flat);
+        let q = Query::new(record);
+        let accept = 1e-3;
+        let on = Vec3::new(20.5, 0., 5.);
+        for off in [0., 0.9 * accept, -0.9 * accept] {
+            let found = q.faces_at(on + Vec3::Y * off, accept);
+            assert_eq!(found.iter().map(|x| x.1).collect::<Vec<_>>(), [9], "{off}");
+        }
+        for off in [1.1 * accept, -1.1 * accept, 50.] {
+            assert_eq!(q.faces_at(on + Vec3::Y * off, accept), [], "{off}");
+        }
+        for (middle, _) in middles {
+            for off in [0., 0.5 * accept, 3. * accept, 0.2] {
+                let p = middle + Vec3::Y * off;
+                let mut found: Vec<usize> = q.faces_at(p, accept).iter().map(|x| x.1).collect();
+                found.sort_unstable();
+                let asked: Vec<usize> = (0..q.record().faces.len())
+                    .filter(|f| q.face_contains(*f, p, accept))
+                    .collect();
+                assert_eq!(found, asked, "{p:?}");
+            }
+        }
+    }
+
     /// A ball patch lies on its sphere, so a ray meets it where it meets the sphere: from
     /// (−5, 2, 3) along x, the sphere of radius 2 about (1, 2, 3) is met 6 ∓ 2 along, at 4 and 8
     /// (s² − 12 s + 32 = 0). A torus is not met exactly yet: no answer, rather than none met.
@@ -2504,6 +2871,55 @@ mod tests {
             assert_eq!(ray_crossings(&ctrl, Vec2::new(0.5, 3.0)), Some(0));
             assert_eq!(ray_crossings(&ctrl, Vec2::new(1.0, 1.0)), None);
         }
+    }
+
+    /// A bilinear sheet over [0, 3] x [0, 1] with a knot at each of its columns' x. In order (0, 1,
+    /// 2, 3) it lies flat. With the middle two swapped (0, 2, 1, 3) its middle span runs back over
+    /// the others, in the same plane. Standing upright from the third column on, it turns by a
+    /// right angle, which is no fold. A plane has no knots and does not fold.
+    #[test]
+    fn a_sheet_that_runs_back_over_itself_folds() {
+        let sheet = |columns: [[f64; 2]; 4]| {
+            let points = columns
+                .iter()
+                .map(|[x, z]| vec![[*x, 0., *z], [*x, 1., *z]])
+                .collect();
+            let face = |parameters: Surface, domain: [[f64; 2]; 2]| Face {
+                deviation: None,
+                parameters: Some(parameters.clone()),
+                surface: Some(parameters),
+                domain,
+                forward: Some(true),
+                loops: Vec::new(),
+            };
+            let plane = Surface::Plane {
+                origin: [0.; 3],
+                u_axis: [1., 0., 0.],
+                v_axis: [0., 1., 0.],
+            };
+            Query::new(Record {
+                edges: Vec::new(),
+                faces: vec![
+                    face(
+                        Surface::Spline {
+                            u_knots: vec![0., 0., 1., 2., 3., 3.],
+                            v_knots: vec![0., 0., 1., 1.],
+                            points,
+                        },
+                        [[0., 3.], [0., 1.]],
+                    ),
+                    face(plane, [[0., 1.], [0., 1.]]),
+                ],
+            })
+        };
+        let flat = sheet([[0., 0.], [1., 0.], [2., 0.], [3., 0.]]);
+        assert_eq!(flat.face_folds(0), Some(false));
+        assert_eq!(flat.face_folds(1), Some(false), "a plane");
+        assert_eq!(flat.face_folds(2), None, "no such face");
+        let back = sheet([[0., 0.], [2., 0.], [1., 0.], [3., 0.]]);
+        assert_eq!(back.face_folds(0), Some(true));
+        let upright = sheet([[0., 0.], [1., 0.], [2., 0.], [2., 1.]]);
+        assert_eq!(upright.face_folds(0), Some(false));
     }
 
     /// A spline's box is its control points', a NURBS surface's its points dropped from their

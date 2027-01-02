@@ -385,7 +385,7 @@ mod entry_turn_with_navigation {
     /// the view to navigate on.
     fn turning(middle: &str) -> (Harness, Camera, Pos2) {
         let mut h = Harness::new();
-        h.app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
+        h.app.preferences.navigation.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
         h.call("ui.view", json!({"view": "iso"}));
         h.settle();
         // As the plane's click starts it, without the step's settling frames: the turn has
@@ -862,6 +862,36 @@ fn extrude_from_an_open_used_sketch_picks_its_new_profile() {
         let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
         assert!((volume - (40.0 * 30.0 * 10.0 + 20.0 * 30.0 * 10.0)).abs() < 1e-6, "both blocks are solid: {volume}");
     }
+}
+
+/// Without off-thread work, as in these tests, Extrude is open once its start returns, however long the model
+/// behind the sketch it ends takes: here 400 ms more than usual, longer than the desktop app waits at once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn extrude_from_an_open_used_sketch_waits_for_a_model_that_takes_long() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 10, "profiles": [0]})).unwrap();
+    h.app.edit_feature(sketch);
+    h.settle();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [60, 0], "p1": [80, 30]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    crate::sketch_view::REFRESH_TAKES_LONGER.set(std::time::Duration::from_millis(400));
+    // (started itself, as a step of the harness draws frames after it, in which a late Extrude opens too)
+    h.app.start("solid.extrude");
+    crate::sketch_view::REFRESH_TAKES_LONGER.set(std::time::Duration::ZERO);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Extrude { .. })), "Extrude is open");
+    h.settle();
+    h.step(&json!({"click": {"world": [70, 15, 0]}})).unwrap();
+    h.settle();
+    let new = h.app.session.model.state().sketch(sketch).unwrap().profiles.iter().position(|p| p.contains(cad_values::Vec2::new(70.0, 15.0)));
+    let index = new.unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [solidcraft_engine::Sel::Profile { sketch, index }], "the new rectangle");
 }
 
 /// #6940: one used sketch gives several features in a row. Extrude from the sketch's menu (here
@@ -1375,7 +1405,7 @@ mod remembered_sketch_views {
 fn sketch_mode_belongs_to_one_tile_and_focus_never_finishes_it() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.run("tab.view.layout", json!({"layout":"side_by_side"})).unwrap();
     let owner = app.docs.views.active().id;
     let other = app.docs.views.ids().find(|id| *id != owner).unwrap();
@@ -1400,7 +1430,7 @@ fn sketch_camera_round_trip_changes_only_its_owner_even_with_linked_cameras() {
     use serde_json::json;
     for choice in [SketchExitView::Keep, SketchExitView::Previous, SketchExitView::UnlessRotated] {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.preferences.look_at_anim = false;
+        app.preferences.navigation.look_at_anim = false;
         app.preferences.sketch_exit_view = choice;
         app.run("tab.view.layout", json!({"layout":"side_by_side"})).unwrap();
         let owner = app.docs.views.active().id;
@@ -1447,7 +1477,7 @@ fn model_sketch_fallback_preserves_render_and_sheet_ground_views() {
 fn moving_a_sketching_view_to_another_window_keeps_its_owner_and_camera_return() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.preferences.sketch_exit_view = crate::prefs::SketchExitView::Previous;
     let owner = app.docs.views.active().id;
     crate::documents::view_duplicate(&mut app, owner).unwrap();
@@ -1485,7 +1515,7 @@ fn starting_a_sketch_in_another_window_changes_only_the_destination_camera() {
     use serde_json::json;
     use solidcraft_viewport::{Camera, ViewSpec};
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.preferences.sketch_exit_view = crate::prefs::SketchExitView::Previous;
     let caller = app.docs.views.active().id;
     let owner = crate::documents::view_duplicate(&mut app, caller).unwrap();
@@ -1605,7 +1635,7 @@ fn model_sketch_fallback_parks_one_card_in_a_full_sheet_or_render_layout() {
 fn refused_new_edit_finishes_and_notifies_the_original_window_exactly_once() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     app.preferences.sketch_exit_view = crate::prefs::SketchExitView::Previous;
     let caller = app.docs.views.active().id;
     let owner = crate::documents::view_duplicate(&mut app, caller).unwrap();
@@ -1635,7 +1665,7 @@ fn refused_new_edit_finishes_and_notifies_the_original_window_exactly_once() {
 fn a_finished_sketch_notice_survives_its_dialog_commit_then_dismisses_on_the_next_edit() {
     use serde_json::json;
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    app.preferences.look_at_anim = false;
+    app.preferences.navigation.look_at_anim = false;
     let first = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
@@ -2100,7 +2130,7 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
     let drawing = app.session.drawing("drawing.inspect").unwrap();
     let section = drawing.view(cut).unwrap();
-    assert_eq!(drawing.label_text(cut).as_deref(), Some("A-A"));
+    assert_eq!(drawing.label_text(cut, &|text| solidcraft_engine::paper_words::resolve(&drawing.language, text)).as_deref(), Some("A-A"));
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, section, 2), "A-A");
     assert_eq!(crate::drawing_workspace::browser::name_of(&app, cut).as_deref(), Some("A-A"));
 }

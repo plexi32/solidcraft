@@ -150,6 +150,15 @@ thread_local! {
     /// The area round the section, the arrows and the arc whose presses the hot points took last
     /// frame (screen), for [`contains_pointer`].
     static OWNED: RefCell<Vec<egui::Rect>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` and `OWNED` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<Pos2>> = const { RefCell::new(crate::per_view::Kept::new()) };
+    static OWNED_KEPT: RefCell<crate::per_view::Kept<egui::Rect>> = const { RefCell::new(crate::per_view::Kept::new()) };
+}
+
+/// The handles and their area are those view `to` drew ([`crate::per_view`]).
+pub(super) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
+    crate::per_view::turn(&OWNED, &OWNED_KEPT, from, to);
 }
 
 /// Is `p` on a handle of the open Frame Member dialog's section, or in the area round the section,
@@ -330,13 +339,14 @@ fn set_anchor(d: &mut Dialog, index: usize) {
         m.anchor = index;
         m.offset = Default::default();
         m.locate = None;
+        m.from_anchor = None;
     }
     d.error = None;
 }
 
 /// Move the section `off` (Offset A and B, mm) from its anchor: the offsets marked in `write`
 /// written as lengths (the others kept as typed) and `locate` with them, so the section is drawn
-/// there at once. Nothing past the largest profile; true when written.
+/// there at once. Nothing for an offset too large; true when written.
 fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2], write: [bool; 2]) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
     let Some(at) = locate_for(view, m.anchor, off) else { return false };
@@ -346,17 +356,18 @@ fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2],
         }
     }
     m.locate = Some(at);
+    m.from_anchor = Some(off);
     d.error = None;
     true
 }
 
-/// An offset's text in mm (empty is 0), none while it is not a length within the largest profile.
+/// An offset's text in mm (empty is 0), none while it is not a length the engine takes.
 fn offset_value(app: &SolveApp, text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() {
         return Some(0.0);
     }
-    crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| solidcraft_engine::doc::frame::within_profile_size(*v))
+    crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| solidcraft_engine::doc::frame::within_offset(*v))
 }
 
 /// `v` rounded to a millionth, so a value at the press plus whole steps reads as typed plus the
@@ -586,7 +597,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
     let owned: Vec<egui::Rect> = owned.into_iter().map(|r| r.expand(OWN_MARGIN)).filter(|r| r.is_finite()).collect();
     for (k, r) in owned.iter().enumerate() {
-        ui.interact(*r, egui::Id::unique(("sc_frame_anchor_owned", k)), egui::Sense::click_and_drag());
+        motion::over_views(ui, *r, egui::Id::unique(("sc_frame_anchor_owned", k)), egui::Sense::click_and_drag());
     }
     OWNED.with(|o| *o.borrow_mut() = owned);
     let mut dot_hits: Vec<Option<egui::Response>> = vec![None; dots.len()];
@@ -597,7 +608,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         match target {
             Target::Dot(i) => {
                 let Some((dot, _)) = dots.get(i) else { continue };
-                let r = ui.interact(press_area(at), egui::Id::unique(("sc_frame_anchor_dot", dot.name)), egui::Sense::click());
+                let r = motion::over_views(ui, press_area(at), egui::Id::unique(("sc_frame_anchor_dot", dot.name)), egui::Sense::click());
                 if r.clicked() {
                     let index = dot.index;
                     with_dialog(app, |_, d| set_anchor(d, index));
@@ -814,7 +825,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         crate::scenario::publish_handle(handle, a.grip);
         DRAWN.with(|h| h.borrow_mut().push(a.grip));
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr_by_id(tip));
+            r.clone().backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), app.tr_by_id(tip)));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });
@@ -844,7 +855,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
         }
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr(ROTATE_TIP));
+            r.clone().backing_on_hover_text(crate::tool_modifiers::mac_key_names(ui.ctx(), app.tr(ROTATE_TIP)));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });

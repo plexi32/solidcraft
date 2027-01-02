@@ -12,10 +12,12 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 use crate::{Result, SolidError};
 
 mod collision;
+pub mod nesting;
 mod quadric;
 mod topology;
 pub mod volume;
 
+pub(super) use collision::orient2;
 use collision::Bounds;
 use quadric::Quadric;
 
@@ -114,7 +116,7 @@ fn orient(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<bool> {
 }
 // Exact floating expansions for collision predicates. An uncertain product
 // residual or overflow makes the caller conservatively reject the candidate.
-fn grow(expansion: &[f64], mut q: f64) -> Option<Vec<f64>> {
+pub(super) fn grow(expansion: &[f64], mut q: f64) -> Option<Vec<f64>> {
     let mut out = Vec::new();
     for &value in expansion {
         let sum = q + value;
@@ -137,20 +139,19 @@ fn grow(expansion: &[f64], mut q: f64) -> Option<Vec<f64>> {
     Some(out)
 }
 
-fn difference(a: f64, b: f64) -> Option<Vec<f64>> {
+pub(super) fn difference(a: f64, b: f64) -> Option<Vec<f64>> {
     grow(&[a], -b)
 }
 
-fn product(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+// The rounding error of a product smaller than this can be too small for an f64.
+pub(super) const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
+
+pub(super) fn product(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     let mut result = Vec::new();
     for &x in a {
         for &y in b {
             let high = x * y;
-            if !high.is_finite()
-                || (x != 0.0
-                    && y != 0.0
-                    && high.abs() < f64::MIN_POSITIVE * 18_014_398_509_481_984.0)
-            {
+            if !high.is_finite() || (x != 0.0 && y != 0.0 && high.abs() < LEAST_EXACT_PRODUCT) {
                 return None;
             }
             let low = x.mul_add(y, -high);
@@ -650,10 +651,10 @@ fn queue_vertex(
 ///
 /// # Errors
 /// Returns an error for malformed indices, non-finite data, numerically uncertain triangles, an all-degenerate mesh,
-/// oppositely wound or attribute-conflicting duplicate faces, edges shared by more
+/// oppositely wound duplicate faces, edges shared by more
 /// than two distinct faces or with inconsistent winding, or zero-area facets whose
 /// removal would open a sealed edge and that no facet with area can absorb.
-/// Exact redundant facets are removed.
+/// Redundant facets are removed; the first copy keeps its corner normals.
 pub fn reduce_mesh(
     positions: &[[f64; 3]],
     indices: &[u32],
@@ -1161,6 +1162,88 @@ mod tests {
                 cross * 0.5
             })
             .sum()
+    }
+
+    #[test]
+    fn plane_cut_on_grid_edges_does_not_duplicate_corners_or_cap_the_cut() {
+        use crate::mesh_cut::{cut, Keep, Source};
+        let (positions, indices) = grid_cube(2);
+        let triangles: Vec<_> = indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let source = Source {
+            positions: &positions,
+            triangles: &triangles,
+            normals: &[],
+        };
+        let sliced = cut(source, [0., 0., 1.], [0., 0., 1.], Keep::Both, 48, || false).unwrap();
+        assert_eq!((sliced.contours.loops, sliced.contours.chains), (1, 0));
+        let top = sliced.positive.unwrap();
+        let bottom = sliced.negative.unwrap();
+        for piece in [&top, &bottom] {
+            assert_eq!(piece.triangles.len(), 24);
+            assert_eq!(piece.positions.iter().filter(|p| p[2] == 1.).count(), 8);
+            assert!(piece.positions.iter().all(|p| positions.contains(p)));
+        }
+        let flipped = cut(
+            source,
+            [0., 0., 1.],
+            [0., 0., -1.],
+            Keep::Positive,
+            48,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(flipped.positive.unwrap(), bottom);
+        assert!(flipped.negative.is_none());
+    }
+
+    #[test]
+    fn open_scan_keeps_the_shared_crossing_and_its_two_shading_normals() {
+        use crate::mesh_cut::{cut, Keep, Source};
+        let (positions, indices) = grid(1);
+        let triangles: Vec<_> = indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let a = [0., 0., 1.];
+        let b = [0., 1., 0.];
+        let source = Source {
+            positions: &positions,
+            triangles: &triangles,
+            normals: &[[a; 3], [b; 3]],
+        };
+        let origin = [0.25, 0., 0.];
+        let normal = [1., 0., 0.];
+        let result = cut(source, origin, normal, Keep::Both, 3, || false).unwrap();
+        assert_eq!((result.contours.loops, result.contours.chains), (0, 1));
+        for (piece, expected) in [
+            (result.positive.unwrap(), 0.75),
+            (result.negative.unwrap(), 0.25),
+        ] {
+            assert_eq!(
+                area(&piece.positions, piece.triangles.as_flattened()),
+                expected
+            );
+            assert_eq!(piece.positions.len(), 5);
+            assert_eq!(piece.triangles.len(), 3);
+            let shared = piece
+                .positions
+                .iter()
+                .position(|p| *p == [0.25, 0.25, 0.])
+                .unwrap() as u32;
+            let normals: Vec<_> = piece
+                .triangles
+                .iter()
+                .zip(&piece.normals)
+                .filter(|(face, _)| face.contains(&shared))
+                .map(|(_, n)| *n)
+                .collect();
+            assert!(normals.contains(&[a; 3]));
+            assert!(normals.contains(&[b; 3]));
+        }
+        assert!(cut(source, origin, normal, Keep::Negative, 2, || false).is_err());
     }
 
     #[test]
@@ -1903,14 +1986,44 @@ mod tests {
         assert_eq!(area(&actual.positions, &actual.indices), 4.);
     }
 
+    /// One triangle given twice, the second copy with another normal at one corner. The two
+    /// copies are one piece of surface, so the mesh is the first copy with its own normals,
+    /// as it is where the copies agree
+    /// (`cyclic_duplicate_facets_keep_the_first_winding_and_vertex_associated_normals`).
     #[test]
-    fn duplicate_facets_with_conflicting_corner_normals_are_refused() {
+    fn a_duplicate_facet_with_other_corner_normals_is_dropped_and_the_first_keeps_its_own() {
         let positions = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.]];
         let indices = [0, 1, 2, 1, 2, 0];
         let mut normals = [[0., 0., 1.]; 6];
         normals[3] = [1., 0., 1.];
-        let error = reduce_mesh(&positions, &indices, Some(&normals), 1).unwrap_err();
-        assert!(error.to_string().contains("conflicting corner normals"));
+        let reduced = reduce_mesh(&positions, &indices, Some(&normals), 1).unwrap();
+        assert_eq!(reduced.original_triangles, 2);
+        assert_eq!(reduced.reduced_triangles, 1);
+        assert_eq!(reduced.removed_duplicate_triangles, 1);
+        assert_eq!(reduced.positions, positions);
+        assert_eq!(reduced.indices, [0, 1, 2]);
+        assert_eq!(reduced.corner_normals, Some(normals[..3].to_vec()));
+    }
+
+    /// A 2 x 2 grid of squares whose first triangle is given twice, the copy with other corner
+    /// normals: it reduces to the triangles and normals the grid gives without the copy.
+    #[test]
+    fn a_duplicate_facet_with_other_corner_normals_reduces_as_the_mesh_without_it() {
+        let (positions, unique) = grid(2);
+        let normals = vec![[0., 0., 1.]; unique.len()];
+        let mut duplicated = unique.clone();
+        duplicated.extend_from_slice(&unique[..3]);
+        let mut doubled_normals = normals.clone();
+        doubled_normals.extend([[1., 0., 1.], [0., 1., 1.], [0., 0., 2.]]);
+        let expected = reduce_mesh(&positions, &unique, Some(&normals), 4).unwrap();
+        assert!(expected.reduced_triangles < expected.original_triangles);
+        let actual = reduce_mesh(&positions, &duplicated, Some(&doubled_normals), 4).unwrap();
+        assert_eq!(actual.original_triangles, 9);
+        assert_eq!(actual.removed_duplicate_triangles, 1);
+        assert_eq!(actual.reduced_triangles, expected.reduced_triangles);
+        assert_eq!(actual.positions, expected.positions);
+        assert_eq!(actual.indices, expected.indices);
+        assert_eq!(actual.corner_normals, expected.corner_normals);
     }
 
     #[test]
