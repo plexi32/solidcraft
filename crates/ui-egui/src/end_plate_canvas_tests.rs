@@ -703,6 +703,33 @@ fn canvas(h: &crate::scenario::Harness, at: &str) -> (Value, Canvas, Vec<Vec<[f6
     }
 }
 
+/// The sketch's values are millimetres, shown to 0.1: Enter on the text the box opened with
+/// changes nothing, whatever the design's unit.
+#[test]
+fn accepting_an_end_plate_value_unchanged_keeps_the_plate() {
+    for unit in ["in", "mm"] {
+        let mut h = editor();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = unit.into();
+        if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.params["plate"]["x1"] = json!("40.02 mm");
+        }
+        h.frames_after_preview(3);
+        open_window(&mut h);
+        let (before, c, s) = canvas(&h, unit);
+        let view = View::of(&c.big.cam.unwrap(), c.big.rect.unwrap());
+        let w = dims(&before, false, &s, &none(), None, f64::from(view.scale)).into_iter().find(|d| d.key == "w").unwrap();
+        let at = label_rect(&w, &view).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(3);
+        assert_eq!(canvas(&h, unit).1.big.edit.map(|e| e.2).as_deref(), Some("80"), "{unit}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames_after_preview(5);
+        let (after, c, _) = canvas(&h, unit);
+        assert!(c.big.edit.is_none(), "{unit}: Enter closes the box");
+        assert_eq!(after["plate"], before["plate"], "{unit}");
+    }
+}
+
 /// The Edit Plate window's sketch, as a hand drives it: a click on the width opens its value,
 /// typing sets it, a drag moves the right edge, H and a click add a hole, and the wheel
 /// zooms the sketch (not the model) although the window covers the view.
@@ -747,6 +774,15 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     h.step(&json!({"key": "Y", "ctrl": true})).unwrap();
     h.frames_after_preview(3);
     assert_eq!(x1(&h, "redo both"), "60 mm");
+    // The Undo and Redo buttons step through the sketch's edits too, Redo although the design has
+    // none of its own.
+    assert!(h.app.session.redo.is_empty());
+    h.step(&json!({"click": {"handle": "titlebar:undo"}})).unwrap();
+    h.frames(2);
+    assert_eq!(x1(&h, "button undo"), "50 mm");
+    h.step(&json!({"click": {"handle": "titlebar:redo"}})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!(x1(&h, "button redo"), "60 mm");
     // H, then a click on the plate: a hole there.
     let spot = view.screen([-30.0, 30.0]);
     h.step(&json!({"move": [spot.x, spot.y]})).unwrap();
@@ -1900,6 +1936,34 @@ fn end_plate_make_type_applies_then_splits_then_opens_the_new_type() {
     assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
     let editing = h.app.dialog.as_ref().and_then(|d| d.editing).map(|e| e.0);
     assert_eq!(editing, made.iter().find(|t| t.1 == "EP-2").map(|t| t.0), "EP-2's editor is open");
+}
+
+/// After an Undo the next feature's id is past the ones given out before, not the design's own counter: the
+/// preview still answers, and Make EP-2 splits the type that OK made (#46702).
+#[test]
+fn end_plate_preview_and_make_type_work_after_an_undo() {
+    let mut h = two_ends_on_the_mating_surface();
+    for _ in 0..2 {
+        h.app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [0, 200, 0]})).unwrap();
+    }
+    for _ in 0..2 {
+        h.app.session.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert!(h.app.session.next_item_id().unwrap() > h.app.session.doc.next_id, "the ids given out stay given out");
+    h.frames_after_preview(30);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    let kinds = match h.app.preview.report.as_mut() {
+        Some(r) => &mut r["mating"],
+        None => panic!("no preview reply"),
+    };
+    *kinds = mating_answer();
+    (kinds[0]["ends"], kinds[1]["ends"]) = (json!([2]), json!([1]));
+    h.frames(3);
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button");
+    h.step(&json!({"click": at})).unwrap();
+    frames_until(&mut h, |h| types(h).len() == 2);
+    let made = types(&h);
+    assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
 }
 
 /// Make EP-2 on an OK that is refused applies nothing and moves no ends: the split is

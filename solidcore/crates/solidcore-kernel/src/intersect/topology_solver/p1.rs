@@ -492,6 +492,19 @@ pub fn best_answer_so_far<O>(s: &GlobalSolver<'_, O>) -> Option<f64> {
     best
 }
 
+/// (not upstream) What a solve nested in the solver state `s` is asked for, where upstream asks
+/// for every solution whatever `s` is asked for: every solution, but the one solution when that
+/// is all `s` needs ([`SolutionRequested::AnyWithin`]), so that the nested solve too stops at
+/// the first.
+#[must_use]
+pub(super) fn nested_request<O>(s: &GlobalSolver<'_, O>) -> SolutionRequested {
+    if s.solution_requested == SolutionRequested::AnyWithin {
+        SolutionRequested::AnyWithin
+    } else {
+        SolutionRequested::All
+    }
+}
+
 /// Optional vector `index` of the solver state (`m_cpOptVectors[index]`).
 fn opt_vector<O: SolutionObject>(s: &GlobalSolver<'_, O>, index: usize) -> Result<Vec3> {
     s.opt_vector(index)
@@ -893,6 +906,10 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
         for id in list_ids {
             if self.is_least() {
                 break; // no better answer anywhere
+            }
+            // (not upstream) the one solution asked for is found: no object left matters
+            if self.base.is_answered() {
+                break;
             }
             self.kernel.check_cancelled(OP_TWO_TREES)?;
             let item = *tree1.list(id)?;
@@ -2051,7 +2068,7 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
                     {
                         SolutionRequested::Single
                     } else {
-                        SolutionRequested::All
+                        nested_request(s)
                     },
                 },
             )?

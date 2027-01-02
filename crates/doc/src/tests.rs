@@ -110,6 +110,7 @@ mod weld_tests {
                     gap_mm: None,
                     angle_deg: None,
                     fillet: None,
+                    groove_depth_mm: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -5683,6 +5684,33 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     assert!(Document::from_json(&doc.to_json()).is_ok(), "the inserted feature must leave a reopenable design");
 }
 
+#[test]
+fn timeline_folder_at_a_nested_boundary_keeps_successive_insertions_together() {
+    let mut doc = Document::new("folder boundary");
+    let sketch = || FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() };
+    let a = doc.add_feature(sketch(), None).unwrap();
+    let b = doc.add_feature(sketch(), None).unwrap();
+    let outer = ObjectId::numbered(100);
+    let inner = ObjectId::numbered(101);
+    doc.timeline_groups.push(TimelineGroup { id: outer, name: "Outer".into(), parent: None, features: vec![b], joints: vec![] });
+    doc.timeline_groups.push(TimelineGroup { id: inner, name: "Inner".into(), parent: Some(outer), features: vec![a], joints: vec![] });
+    doc.marker = Some(1);
+
+    let first = doc.add_feature_at_marker(sketch(), None, 0, Some(inner)).unwrap();
+    let second = doc.add_feature_at_marker(sketch(), None, 0, Some(inner)).unwrap();
+    assert_eq!(doc.timeline_groups[1].features, [a, first, second]);
+    assert_eq!(doc.marker, Some(3));
+
+    // Without a view's choice the same boundary still belongs to the enclosing folder.
+    let next = doc.add_feature(sketch(), None).unwrap();
+    assert_eq!(doc.timeline_groups[0].features, [next, b]);
+    doc.marker = None;
+    let appended = doc.add_feature_at_marker(sketch(), None, 0, Some(outer)).unwrap();
+    assert!(!doc.timeline_groups.iter().any(|g| g.features.contains(&appended)));
+    assert!(non_contiguous_timeline_group(&doc.features, &doc.timeline_groups).is_none());
+    assert!(Document::from_json(&doc.to_json()).is_ok());
+}
+
 /// Folder 1 holds feature 10 and folders 2 (20) and 3 (30); folder 4 (40) stands alone, 5 and 6 are
 /// each other's parent and 7's parent is missing.
 #[test]
@@ -8195,6 +8223,17 @@ fn a_surface_tool_face_is_a_pick_on_its_own_body() {
             vec![tool],
             [Some("T"), None],
         ),
+        // The reference face of an Angle extension comes first, on the body that is extended (#35407).
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "0 mm", "face": [1, 2, 3], "up_to": {"face": at}}),
+            vec![face, tool],
+            [Some("B"), Some("T")],
+        ),
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "1 mm", "face": [1, 2, 3]}),
+            vec![face],
+            [Some("B"), None],
+        ),
         (
             serde_json::json!({"type": "split_face", "body": "B", "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
             vec![face, tool],
@@ -8229,6 +8268,66 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     // Other kinds keep their own rule: a thread's slot is its target body, the rest none.
     let thread: FeatureKind = serde_json::from_value(serde_json::json!({"type": "thread", "face": [3, 0, 2], "target_bodies": ["T"]})).unwrap();
     assert_eq!(thread.face_slot_body(0), Some("T"));
+}
+
+/// Each face of an Untrim says for itself whether it is picked where its body is shown (#34052): the
+/// first with the feature's `shown_pick`, as a one-face Untrim always has, each further one with
+/// its own, left out when it is not. Each keeps its own body when a body is renamed.
+#[test]
+fn each_face_of_an_untrim_says_which_model_it_is_picked_in() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 2.0, 0.0]}, "shown_pick": true,
+        "additional_faces": [{"body": "B", "point": [3.0, 2.0, 0.0]}, {"body": "C", "point": [5.0, 2.0, 0.0], "shown_pick": true}]
+    });
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    let faces = |kind: &FeatureKind| kind.untrim_faces().into_iter().map(|f| (f.body.0, f.point.0.x, f.shown_pick)).collect::<Vec<_>>();
+    assert_eq!(faces(&kind), [("A".to_string(), 1.0, true), ("B".to_string(), 3.0, false), ("C".to_string(), 5.0, true)]);
+    assert_eq!(kind.face_points().iter().map(|p| p.x).collect::<Vec<_>>(), [1.0, 3.0, 5.0]);
+    assert_eq!([0, 1, 2, 3].map(|slot| kind.face_slot_body(slot)), [Some("A"), Some("B"), Some("C"), None]);
+    kind.remap_bodies(&std::collections::BTreeMap::from([("C".into(), "Renamed".into())]));
+    assert_eq!(kind.input_bodies(), ["A", "B", "Renamed"]);
+    // A design saved before `additional_faces` has the one face.
+    let one: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_untrim", "face": {"body": "A", "point": [1, 2, 0]}})).unwrap();
+    assert_eq!(faces(&one), [("A".to_string(), 1.0, false)]);
+}
+
+/// Each face of an Untrim kept on its body (`picks_on_bodies`, #41126) moves only with that body, the
+/// first with its hole, and stays where its body does not move; one kept in the feature's component
+/// moves with the feature. Only the bodies picks are kept on are named, and the field is left out
+/// where it is not set.
+#[test]
+fn each_face_of_an_untrim_moves_with_the_body_it_is_kept_on() {
+    let saved = serde_json::json!({
+        "type": "surface_untrim", "face": {"body": "A", "point": [1.0, 0.0, 0.0]}, "holes": [[2.0, 0.0, 0.0]], "shown_pick": true, "picks_on_bodies": true,
+        "additional_faces": [
+            {"body": "B", "point": [3.0, 0.0, 0.0], "shown_pick": true},
+            {"body": "C", "point": [5.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true},
+            {"body": "D", "point": [7.0, 0.0, 0.0], "shown_pick": true, "picks_on_bodies": true}
+        ]
+    });
+    let along = |x: f64, y: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+    let moved = |body: &str| match body {
+        "A" => Some(along(100.0, 0.0)),
+        "D" => Some(along(200.0, 0.0)),
+        _ => None,
+    };
+    let points = |kind: &mut FeatureKind| kind.source_picks_mut().into_iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+    let mut kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap(), saved);
+    assert!(kind.keeps_picks_on_bodies());
+    assert_eq!(kind.bodies_picked_on(), ["A", "C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(101.0, 0.0), (102.0, 0.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
+    // The first in the component's frame, a further one on its body: the feature keeps picks on bodies.
+    let mut further = saved;
+    for key in ["shown_pick", "picks_on_bodies"] {
+        further.as_object_mut().unwrap().remove(key);
+    }
+    let mut kind: FeatureKind = serde_json::from_value(further).unwrap();
+    assert_eq!(kind.bodies_picked_on(), ["C", "D"]);
+    kind.transform_geometry_with_bodies(&along(0.0, 10.0), &moved);
+    assert_eq!(points(&mut kind), [(1.0, 10.0), (2.0, 10.0), (3.0, 10.0), (5.0, 0.0), (207.0, 0.0)]);
 }
 
 /// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
@@ -8925,14 +9024,37 @@ fn captured_move_frame_takes_a_world_motion_into_each_move_of_a_step() {
     let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
     let motion = rigid(Vec3::new(2.0, 4.0, -6.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 2.0, 3.0), 0.9);
     for (index, at) in [(0, inner_at), (1, inner_at), (2, outer_at)] {
-        let (frame, carried) = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
-        assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "move {index} carries the part where the step puts it");
+        let step_frame = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let carried = step_frame.carried(&path).unwrap();
+            assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "{path:?} is carried where the step puts it");
+        }
+        let frame = step_frame.frame;
         let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
         let mut edited = moves.clone();
         edited[index] = step(moves[index].occurrence, moves[index].space, mat_mul(&in_frame, &moves[index].eval_delta(&vals).unwrap()));
         assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "move {index} takes the motion");
     }
     assert!(doc.captured_move_frame(&vals, &moves, 3).unwrap().is_none());
+
+    // The outer move first: a world move of the inner part is replayed on top of it, a local one
+    // goes along with it. The frame for the inner part's path takes the motion either way.
+    for later in [
+        vec![moves[1].clone()],
+        vec![moves[0].clone()],
+        vec![moves[1].clone(), step(outer_id, MoveSpace::World, rigid(Vec3::new(3.0, 0.0, 1.0), Vec3::ZERO, Vec3::Y, 0.5))],
+    ] {
+        let mut moves = vec![moves[2].clone()];
+        moves.extend(later);
+        let step_frame = doc.captured_move_frame(&vals, &moves, 0).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let frame = step_frame.frame_at(&path).unwrap();
+            let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
+            let mut edited = moves.clone();
+            edited[0] = step(outer_id, MoveSpace::Local, mat_mul(&in_frame, &moves[0].eval_delta(&vals).unwrap()));
+            assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "{path:?} takes the motion");
+        }
+    }
 }
 
 #[test]
