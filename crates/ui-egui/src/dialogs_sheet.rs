@@ -20,7 +20,7 @@ use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle
 use solidcraft_ui_intent::form::{CardDelete, Quantity};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
+use crate::dialogs::{Dialog, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -742,7 +742,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "sheet.hardware" => (
             Sm::Hardware { kind: 0, thread: "M3".into(), length: crate::dialogs::length_default(&app.session, "10") },
-            vec![SelInput::new("ui.hardware_place", HOLE_FACES, true)],
+            vec![SelInput { multi: true, ..SelInput::face_place("ui.hardware_place") }],
         ),
         "sheet.flat_pattern" => (
             Sm::FlatPattern { data: None, key: None, status: None, export: None, hardware_notes: false, profile: None },
@@ -2928,6 +2928,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             (f, curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, app.session.active_sketch)).collect())
         }
         FeatureKind::SheetFlange {
+            balance_returns: _,
             edges,
             height,
             angle,
@@ -2949,6 +2950,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             k_factor,
             bend_allowance,
             open_picks: _,
+            setback_from: _,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -3349,7 +3351,7 @@ pub fn hem_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Sheet(Sm::Hem { gap, flip, .. }) = &d.kind else { return None };
     let Sel::Edge { point, .. } = d.inputs.first()?.items.first()? else { return None };
     let (n, end, thickness) = edge_frame(app, d)?;
-    let gap = app.session.doc.eval(gap, ValueKind::Length).ok().filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(0.0);
+    let gap = crate::length_input::eval(&app.session.doc, gap, ValueKind::Length).ok().filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(0.0);
     // The hem's side of the sheet, as a unit vector along the larger face's normal, and the
     // distance of the layer's centre line from the face the edge lies on.
     let (side, depth) = if *flip { (n, gap + thickness / 2.0) } else { (-n, thickness + gap + thickness / 2.0) };

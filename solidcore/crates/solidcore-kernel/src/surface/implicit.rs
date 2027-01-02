@@ -1282,7 +1282,26 @@ pub fn plane_of_net(form: &BSplineSurface) -> Result<Option<Implicit>> {
     let Some(&across) = points.iter().max_by(off) else {
         return Ok(None);
     };
-    let Ok(normal) = chord.cross(across - origin).unitize() else {
+    let across = across - origin;
+    let Ok(normal) = chord.cross(across).unitize() else {
+        return Ok(None);
+    };
+    let plane = Implicit::Plane { origin, normal };
+    if lies_on(form, &plane)? {
+        return Ok(Some(plane));
+    }
+    // Across a narrow strip both chords run nearly along it, and the rounding of their product
+    // tilts the normal along the strip: one 40 long and 0.001 wide lay 1e-10 off its own plane
+    // (#44226). Taken from the part of `across` square to the chord, the normal is square to the
+    // chord to rounding, and what error that part has tilts it about the chord alone, where the
+    // net is only as wide as that part.
+    let Ok(along) = chord.unitize() else {
+        return Ok(None);
+    };
+    let Ok(square) = (across - along * across.dot(along)).unitize() else {
+        return Ok(None);
+    };
+    let Ok(normal) = along.cross(square).unitize() else {
         return Ok(None);
     };
     let plane = Implicit::Plane { origin, normal };
@@ -5562,16 +5581,20 @@ impl AnalyticSupport {
         }
     }
 
-    /// [`Self::short_arc_cylinder`]'s numbers, not proved.
+    /// [`Self::short_arc_cylinder`]'s numbers, not proved. A cylinder's sweep turns
+    /// counter-clockwise about its axis, so the axis runs that way about the arc's first leg, which
+    /// can be against the generators.
     fn cylinder_from_rows(form: &BSplineSurface) -> Option<Self> {
         let (net, _, _) = euclidean_net(form).ok()?;
         let first = *net.first()?.first()?;
         let along_u = *net.last()?.first()? - first;
         let along_v = *net.first()?.last()? - first;
         // the generators run one way or the other; read across them no row is an arc
-        [(along_u, along_v), (along_v, along_u)]
+        let leg_v = *net.first()?.get(1)? - first;
+        let leg_u = *net.get(1)?.first()? - first;
+        [(along_u, along_v, leg_v), (along_v, along_u, leg_u)]
             .into_iter()
-            .find_map(|(generator, across)| {
+            .find_map(|(generator, across, leg)| {
                 let axis = generator.unitize().ok()?;
                 let x = (across - axis * across.dot(axis)).unitize().ok()?;
                 let nominal = Self::Cylinder {
@@ -5585,8 +5608,10 @@ impl AnalyticSupport {
                 let (origin, axis) = (placement.origin(), placement.z_axis());
                 let radial = first - origin;
                 let x = (radial - axis * radial.dot(axis)).unitize().ok()?;
+                let y = axis.cross(x);
+                let y = if leg.dot(y) < 0.0 { -y } else { y };
                 Some(Self::Cylinder {
-                    placement: Axis2Placement::from_stored(origin, x, axis.cross(x)),
+                    placement: Axis2Placement::from_stored(origin, x, y),
                     radius,
                 })
             })
@@ -6349,6 +6374,78 @@ mod tests {
         }
     }
 
+    /// A cylinder of radius 37 and height 19 over 3 degrees, off the origin, is found whichever
+    /// way its arc turns and its generators run, at degree 1 or 3 along them and with u and v
+    /// exchanged. Its axis is +Z for a counter-clockwise arc and -Z for a clockwise one either way.
+    #[test]
+    fn a_short_cylinder_is_found_with_its_generators_against_its_arc() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+
+        let k = Kernel::default();
+        let form = |turn: f64, along: f64, degree: usize, swap: bool, off: f64| {
+            let angle = turn * 3.0_f64.to_radians();
+            let arc = [
+                (37.0, 0.0, 1.0),
+                (37.0, 37.0 * det::tan(angle / 2.0), det::cos(angle / 2.0)),
+                (37.0 * det::cos(angle), 37.0 * det::sin(angle), 1.0),
+            ];
+            let rows: Vec<Vec<CPoint>> = (0..=degree)
+                .map(|i| {
+                    let z = 11.0 + along * 19.0 * i as f64 / degree as f64;
+                    arc.iter()
+                        .enumerate()
+                        .map(|(j, &(x, y, w))| {
+                            // the last row's middle point moved alone leaves no cylinder
+                            let dx = if i == degree && j == 1 { off } else { 0.0 };
+                            CPoint::new((41.0 + x + dx) * w, (-23.0 + y) * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = |p: usize| [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+            let net = if swap {
+                let across = (0..3)
+                    .map(|j| rows.iter().map(|r| r[j]).collect())
+                    .collect();
+                Net::new(across, 2, degree, knots(2), knots(degree)).unwrap()
+            } else {
+                Net::new(rows, degree, 2, knots(degree), knots(2)).unwrap()
+            };
+            BSplineSurface::from_gw_nurb(&net)
+        };
+        for turn in [-1.0, 1.0] {
+            for along in [-1.0, 1.0] {
+                for (degree, swap) in [(1, false), (1, true), (3, false), (3, true)] {
+                    let case = format!("turn {turn}, along {along}, degree {degree}, swap {swap}");
+                    let source = form(turn, along, degree, swap, 0.0);
+                    let found = AnalyticSupport::short_arc_cylinder(&k, &source)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{case}: no cylinder"));
+                    let Some(AnalyticSupport::Cylinder { placement, radius }) =
+                        AnalyticSupport::of(&found)
+                    else {
+                        panic!("{case}: not a cylinder");
+                    };
+                    assert!((radius - 37.0).abs() < 1e-8, "{case}: {radius}");
+                    assert!(placement.z_axis().dot(Vec3::Z) * turn > 0.0, "{case}");
+                    for u in [0.0, 0.37, 1.0] {
+                        for v in [0.0, 0.63, 1.0] {
+                            let uv = Vec2::new(u, v);
+                            let want = source.evaluate_point(uv).unwrap();
+                            let step = found.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                            let is = found.evaluate_step_point(&k, step).unwrap();
+                            assert!(is.distance(want) < 1e-9, "{case}: {is:?}, want {want:?}");
+                        }
+                    }
+                    let deformed = form(turn, along, degree, swap, 0.01);
+                    let named = AnalyticSupport::short_arc_cylinder(&k, &deformed).unwrap();
+                    assert!(named.is_none(), "{case}: deformed");
+                }
+            }
+        }
+    }
+
     /// The verdict on a form is worked out once and then kept, the same as [`lies_on`]'s:
     /// another radius, axis or form is another question, and a kernel that keeps no memo asks
     /// every time (#27356).
@@ -6718,6 +6815,70 @@ mod tests {
             uv_domain: None,
         })
         .unwrap()
+    }
+
+    /// #44226: the plane of a narrow strip is found however its corners come and lie, and a strip
+    /// whose corner is lifted off it is none. The normal from the two long chords of the first one
+    /// lay 1e-10 off it at the far end.
+    #[test]
+    fn a_narrow_flat_strip_lies_in_a_plane() {
+        let on = |corners: [Vec3; 4]| {
+            let found = plane_of_net(&bilinear(corners.map(Vec3::to_array))).unwrap();
+            found.map(|a| match a {
+                Implicit::Plane { normal, .. } => normal,
+                _ => panic!("{a:?}"),
+            })
+        };
+        // The wall 40 long and 0.001 high of a box turned 30 degrees about (1, 2, 3).
+        let wall = [
+            [
+                0.000_295_970_083_958_616_2,
+                -7.621_293_686_382_878e-5,
+                0.000_952_151_929_923_013_8,
+            ],
+            [
+                35.024_096_682_077_39,
+                16.801_167_423_040_383,
+                -9.541_143_842_719_384,
+            ],
+            [0.0; 3],
+            [
+                35.023_800_711_993_43,
+                16.801_243_635_977_244,
+                -9.542_095_994_649_307,
+            ],
+        ]
+        .map(Vec3::from_array);
+        assert!(on(wall).is_some());
+        // Strips along and across the orthonormal thirds, near the origin and off it.
+        let [u, v, n] = [[1.0, 2.0, 2.0], [2.0, 1.0, -2.0], [-2.0, 2.0, -1.0]]
+            .map(|a| Vec3::from_array(a) / 3.0);
+        for at in [Vec3::ZERO, Vec3::new(158.8686, -121.3644, 83.927)] {
+            for (long, wide) in [(40.0, 1e-3), (24.0, 1e-2), (20_000.0, 1e-3), (300.0, 200.0)] {
+                let corner = |i: f64, j: f64| at + u * (long * i) + v * (wide * j);
+                let c = [
+                    corner(0.0, 0.0),
+                    corner(1.0, 0.0),
+                    corner(0.0, 1.0),
+                    corner(1.0, 1.0),
+                ];
+                // From each corner, and with the rows and columns changed over.
+                for [a, b, c, d] in [
+                    [c[0], c[1], c[2], c[3]],
+                    [c[1], c[0], c[3], c[2]],
+                    [c[2], c[3], c[0], c[1]],
+                    [c[3], c[1], c[2], c[0]],
+                ] {
+                    let case = format!("{long} x {wide} at {at:?}");
+                    let found = on([a, b, c, d]).unwrap_or_else(|| panic!("{case}"));
+                    // Square to the strip's length to the rounding of its corners.
+                    let far = f64::EPSILON * (long + at.length()) * 16.0;
+                    assert!(found.dot(u).abs() * long <= far, "{case}: {found:?}");
+                    let lifted = d + n * (1e-9 * (long + at.length()));
+                    assert_eq!(on([a, b, c, lifted]), None, "{case}");
+                }
+            }
+        }
     }
 
     /// #30689 review: the unit circle about the Z axis turns into the unit sphere, whose

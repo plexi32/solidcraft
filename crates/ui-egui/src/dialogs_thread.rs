@@ -783,7 +783,7 @@ const UP_TO_ACCEPT: Accept = FACES | PLANES;
 
 /// The selection inputs of a new thread dialog.
 pub(crate) fn inputs() -> Vec<SelInput> {
-    vec![SelInput::new("Cylindrical face", FACES, false)]
+    vec![SelInput { accept: FACES, ..SelInput::round_face("Cylindrical face") }]
 }
 
 /// The inner end: square or a fade, the fade's typed length (empty: ISO 3508's runout, the
@@ -1652,7 +1652,7 @@ pub(crate) fn start(app: &crate::SolveApp, d: &Dialog) -> Start {
             Sel::Edge { point, .. } | Sel::Vertex { point, .. } => Some(*point),
             _ => None,
         }),
-        offset: if typed.is_empty() { 0.0 } else { doc.eval(typed, solidcraft_engine::doc::expr::Kind::Length).ok()? },
+        offset: if typed.is_empty() { 0.0 } else { crate::length_input::eval(doc, typed, solidcraft_engine::doc::expr::Kind::Length).ok()? },
         modeled: d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
     };
     let world = crate::open_meshing::session_world(&app.session);

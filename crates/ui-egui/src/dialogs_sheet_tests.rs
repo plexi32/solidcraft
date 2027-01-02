@@ -1130,8 +1130,12 @@ fn the_rule_managers_card_fits_its_90_degree_labels() {
     let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dialog", "SHEET METAL RULES")))).map(|r| r.width());
     let plain = card(&h).expect("the rules card");
     for (choice, label) in [(1, "Bend Deduction at 90°"), (2, "Bend Allowance at 90°")] {
-        if let Some(Kind::Sheet(Sm::Rules { unfold, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        // The dropdown fills the value in with the choice; without it the dialog says what is missing.
+        if let Some(Kind::Sheet(Sm::Rules { unfold, values, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *unfold = choice;
+            if let Some(value) = values.last_mut() {
+                *value = "4 mm".into();
+            }
         }
         h.frames(4);
         let drawn: Vec<String> = h
@@ -4528,4 +4532,23 @@ fn convert_edit_window_keeps_a_skipped_face_an_earlier_change_moved() {
     h.frames(5);
     assert!(h.app.dialog.is_none(), "OK closes the window, {:?}", h.app.status);
     assert_eq!(volume(&mut h), before);
+}
+
+/// A bare gap in an inch design is in inches where the hem's handle starts, as at OK.
+#[test]
+fn hem_handle_reads_a_bare_gap_in_the_designs_unit() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    std::sync::Arc::make_mut(&mut app.session.doc).units = "in".into();
+    app.session.selection = vec![edge_sel(&app.session, Vec3::new(50.0, 0.0, 2.5)).unwrap()];
+    app.start("sheet.hem");
+    let at = |gap_text: &str| {
+        let mut d = app.dialog.clone().unwrap();
+        let Kind::Sheet(Sm::Hem { gap, .. }) = &mut d.kind else { panic!("hem dialog") };
+        *gap = gap_text.into();
+        crate::canvas::anchor(&app, &d).unwrap().0
+    };
+    let (bare, written, mm) = (at("0.1"), at("0.1 in"), at("0.1 mm"));
+    assert!(bare.dist(written) < 1e-6, "{bare:?} vs {written:?}");
+    assert!(bare.dist(mm) > 0.5, "{bare:?} vs {mm:?}");
 }

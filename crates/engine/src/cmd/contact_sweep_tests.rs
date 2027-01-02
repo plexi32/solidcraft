@@ -327,6 +327,212 @@ fn contact_depth_at_the_threshold_falls_back_to_the_shared_volume() {
     assert!((0.0..=0.125 + 1e-9).contains(depth), "{hits:?}");
 }
 
+// ---- Interference: a short depth search first ----
+
+/// The plate with two holes of #45062 and a paddle with two of its own, `gap` below it, on a hinge at
+/// the end of the plate; contact sets are off, so a drive goes where it is told.
+fn holed_paddle_under_a_holed_cover(gap: f64) -> Session {
+    let mut s = Session::default();
+    let hole =
+        |x: f64, y: f64, z: f64| ("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 1, 0], "radius": 1.5, "height": 5, "operation": "cut"}));
+    let top = -gap;
+    part(&mut s, "Cover", &[block([5.0, 0.0, 0.0], [65.0, 3.0, 30.0], "new"), hole(33.0, -1.0, 8.0), hole(33.0, -1.0, 22.0)]);
+    let paddle = [block([-3.0, top - 3.0, 0.0], [65.0, top, 30.0], "new"), hole(33.4, top - 4.0, 8.0), hole(33.4, top - 4.0, 22.0)];
+    part(&mut s, "Paddle", &paddle);
+    let at = json!({"occurrence": 0, "point": [0, top - 1.5, 0], "z": [0, 0, -1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Paddle", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Cover", "Paddle"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    s
+}
+
+/// #45062: a paddle turned off the cover it rested on, or lay just under, shares no volume with it, and
+/// is found clear without halving the faces until their depth is enclosed. Standing still, it costs no
+/// search at all.
+#[test]
+fn a_paddle_turned_off_its_cover_is_found_clear_with_a_short_search() {
+    use crate::cmd::motion::contact_sweep::counts;
+
+    for gap in [0.0, 0.01] {
+        let mut s = holed_paddle_under_a_holed_cover(gap);
+        let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+        for degrees in [0.5, 1.0, 3.0, 8.0, 17.0] {
+            drive(&mut s, json!(degrees));
+            counts::take_depth_work();
+            let mut work = 0;
+            let (hits, complete) = g.hits(&s, &mut work, usize::MAX, true).unwrap();
+            assert!(hits.is_empty() && complete, "{gap}, {degrees}: {hits:?}");
+            let searched = counts::take_depth_work();
+            assert!(searched > 0 && searched <= super::QUICK_DEPTH_WORK + 1, "{gap}, {degrees}: searched {searched}");
+            let mut again = 0;
+            assert!(g.hits(&s, &mut again, usize::MAX, true).unwrap().0.is_empty());
+            assert_eq!((again, counts::take_depth_work()), (work, 0), "{gap}, {degrees}: a still pair");
+        }
+    }
+}
+
+/// A paddle passing into its cover is intersected with it once at each position: the volume asked after the
+/// short search is the one reported. The answers do not depend on the order the positions are asked in.
+#[test]
+fn a_paddle_in_its_cover_is_intersected_once_at_each_position() {
+    use crate::cmd::motion::contact_sweep::counts;
+
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    let (cover, paddle) = (occurrence(&s, "Cover"), occurrence(&s, "Paddle"));
+    let (a, b) = (MemberKey::Occurrence(cover), MemberKey::Occurrence(paddle));
+    let g = ContactGeometry::of_sets(&s, &[vec![cover, paddle]]).unwrap();
+    let mut asked = |g: &ContactGeometry, degrees: f64| {
+        drive(&mut s, json!(degrees));
+        counts::take_intersected();
+        let mut work = 0;
+        let hits = hit_bits(g.hits(&s, &mut work, usize::MAX, true)).unwrap();
+        let mut booleans = 8;
+        let volume = g.shared_volume(&s.doc, &a, &b, &mut booleans, 8).unwrap();
+        ((hits, work, volume.to_bits(), booleans), counts::take_intersected())
+    };
+    let positions = [-0.5, -0.3, 0.0, 0.5, 8.0];
+    let alone = positions.map(|at| uncached(&g, |fresh| asked(fresh, at)));
+    for (at, (answer, intersected)) in positions.iter().zip(&alone) {
+        assert_eq!((answer.0.0.len(), *intersected), (usize::from(*at < 0.0), 1), "{at}");
+    }
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [3, 0, 4, 1, 2]] {
+        for i in order {
+            assert_eq!(asked(&g, positions[i]).0, alone[i].0, "{order:?}, {}", positions[i]);
+        }
+    }
+    // Asked again where it stands, a pair takes as much of the volumes a position may ask for.
+    for at in [-0.3, 0.5] {
+        drive(&mut s, json!(at));
+        let frames = g.frames(&s).unwrap();
+        for left in [2, 1, 0] {
+            let of = |g: &ContactGeometry| {
+                let (mut work, mut booleans) = (0, left);
+                let depth = g.depth_unless_clear(0, &s.doc, &frames, &mut work, usize::MAX, &mut booleans).unwrap();
+                (depth.map(|d| (d.lower.to_bits(), d.upper.to_bits())), work, booleans)
+            };
+            let first = uncached(&g, of);
+            assert_eq!((of(&g), of(&g)), (first, first), "{at}, {left} left");
+        }
+    }
+}
+
+/// A clear pair is searched in full where the volumes a position may ask for have run out. Back at that
+/// place with volumes left, it counts the short search alone, as if it had never been there.
+#[test]
+fn a_clear_pair_back_where_it_was_searched_in_full_counts_the_short_search() {
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+    let mut asked = |g: &ContactGeometry, degrees: f64, mut left: usize| {
+        drive(&mut s, json!(degrees));
+        let mut work = 0;
+        let depth = g.depth_unless_clear(0, &s.doc, &g.frames(&s).unwrap(), &mut work, usize::MAX, &mut left).unwrap();
+        (depth.map(|d| (d.lower.to_bits(), d.upper.to_bits())), work)
+    };
+    let alone = uncached(&g, |fresh| asked(fresh, 0.5, 1));
+    assert_eq!(alone, (None, super::QUICK_DEPTH_WORK));
+    let (_, in_full) = asked(&g, 0.5, 0);
+    assert!(in_full > super::QUICK_DEPTH_WORK, "{in_full}");
+    assert_eq!(asked(&g, 8.0, 1).0, None);
+    assert_eq!(asked(&g, 0.5, 1), alone);
+}
+
+/// The hits of `g` in `s` with every pair searched in full, and what that costs.
+fn hits_searched_in_full(g: &ContactGeometry, s: &Session) -> (Vec<Hit>, bool) {
+    let frames = g.frames(s).unwrap();
+    let (mut out, mut complete, mut booleans) = (Vec::new(), true, super::MAX_INTERSECTIONS);
+    for (i, (_, _, a, b)) in g.pairs.iter().enumerate() {
+        let depth = g.depth(i, &frames, &mut 0, usize::MAX, None).unwrap();
+        let hit = if depth.lower > depth.tolerance {
+            true
+        } else if depth.upper <= depth.tolerance {
+            false
+        } else {
+            let volume = g.pair_volume(i, &s.doc, &mut booleans).ok().filter(|v| v.is_finite());
+            complete &= volume.is_some();
+            volume.is_some_and(|v| v > 0.0)
+        };
+        if hit {
+            out.push((Member::clone(a), Member::clone(b), depth.lower.to_bits()));
+        }
+    }
+    (out, complete)
+}
+
+/// A block resting on a plate beside its wall, a hair off it, a sliver into it or well into it, flat or
+/// turned; a rod lying on the plate along a line and a ball over the rim of its hole: each is found
+/// passing into the plate, or not, as a full search finds it, with the same depth to the bit.
+#[test]
+fn a_short_depth_search_finds_what_a_full_one_does() {
+    // The plate's top is at z = 0, the wall's face at x = 40.
+    let plate = [
+        block([0.0, 0.0, -10.0], [50.0, 40.0, 0.0], "new"),
+        block([40.0, 0.0, 0.0], [50.0, 40.0, 10.0], "join"),
+        ("solid.cylinder", json!({"base": [20, 20, -11], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"})),
+    ];
+    let resting = |z: f64| block([10.0, 10.0, z], [30.0, 30.0, z + 5.0], "new");
+    let rod = ("solid.cylinder", json!({"base": [10, 30, 4], "axis": [1, 0, 0], "radius": 4, "height": 20, "operation": "new"}));
+    // Its centre is 4 above a hole of radius 3.
+    let ball = ("solid.sphere", json!({"center": [20, 20, 4], "radius": 5, "operation": "new"}));
+    // The moving part, the angles it is turned to, and how many of them have it in the plate; one
+    // of them shares less than the contact tolerance of depth (1e-4 of the plate's size).
+    let cases = [
+        (resting(1e-5), vec![0.0, -0.3], 0),
+        (resting(0.0), vec![0.0, -0.3, 0.3], 1),
+        (resting(-0.02), vec![0.0], 1),
+        (resting(-1e-3), vec![0.0], 1),
+        (rod, vec![0.0], 0),
+        (ball, vec![0.0], 0),
+    ];
+    for (k, (moving, angles, want)) in cases.into_iter().enumerate() {
+        let mut s = Session::default();
+        part(&mut s, "Plate", &plate);
+        part(&mut s, "Part", &[moving]);
+        // Turned to an angle below 0, the block lifts off the plate about its edge at x = 10.
+        let at = json!({"occurrence": 0, "point": [10, 20, 0], "z": [0, 1, 0]});
+        run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "at": at, "name": "Joint"}));
+        run(&mut s, "contact.create", json!({"occurrences": ["Plate", "Part"]}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Plate"), occurrence(&s, "Part")]]).unwrap();
+        let mut found = 0;
+        for degrees in angles {
+            drive(&mut s, json!(degrees));
+            let short = hit_bits(g.hits(&s, &mut 0, usize::MAX, true)).unwrap();
+            let full = uncached(&g, |fresh| hits_searched_in_full(fresh, &s));
+            assert_eq!(short, full, "case {k} at {degrees}");
+            found += short.0.len();
+        }
+        assert_eq!(found, want, "case {k}");
+    }
+}
+
+/// Carried 10,000 km off together, the paddle and its cover can't be intersected: a pair the short search
+/// leaves open is then searched in full, whether the paddle is clear of the cover or in it.
+#[test]
+fn a_pair_whose_intersection_fails_is_searched_in_full() {
+    let mut s = holed_paddle_under_a_holed_cover(0.0);
+    for (degrees, want) in [(8.0, 0), (-0.3, 1)] {
+        drive(&mut s, json!(degrees));
+        let near = s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>();
+        for occurrence in &mut s.doc_mut().occurrences {
+            occurrence.transform[3][0] += 1e10;
+        }
+        let g = ContactGeometry::of_sets(&s, &[vec![occurrence(&s, "Cover"), occurrence(&s, "Paddle")]]).unwrap();
+        assert!(g.pair_volume(0, &s.doc, &mut 1).is_err(), "{degrees}: the intersection fails there");
+        let (mut work, mut full_work) = (0, 0);
+        let short = hit_bits(g.hits(&s, &mut work, usize::MAX, true)).unwrap();
+        let full = uncached(&g, |fresh| {
+            fresh.depth(0, &fresh.frames(&s).unwrap(), &mut full_work, usize::MAX, None).unwrap();
+            hits_searched_in_full(fresh, &s)
+        });
+        assert_eq!(short, full, "{degrees}");
+        assert_eq!((short.0.len(), work), (want, full_work), "{degrees}");
+        assert!(work > super::QUICK_DEPTH_WORK, "{degrees}: {work}");
+        for (occurrence, transform) in s.doc_mut().occurrences.iter_mut().zip(near) {
+            occurrence.transform = transform;
+        }
+    }
+}
+
 fn rail_value(s: &Session) -> f64 {
     s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0]
 }
@@ -868,8 +1074,8 @@ fn plates_with_countersunk_holes_stop_on_their_outlines() {
 /// narrower: the distance in the plane to the wall at the pin's levels is more than the corner has to
 /// go, up to about 10 times for the thinnest pin, so it is no gap for a move up. Closed in on from the
 /// start toward a placement just past the contact (in the hole's layer alone), the pin comes to rest
-/// clear of the plate and short of the contact; the drive stops short of it too, on the solids' meshes
-/// (taken as nearer by their chord tolerances).
+/// clear of the plate and short of the contact; the drive stops next to it too, never past it: the corner is
+/// then the stand-off of flat parts, at most two touch bands, from the hole's wall.
 #[test]
 fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
     // The pin's radius, how far off the hole's axis along x and where its foot starts, and the direction.
@@ -927,7 +1133,7 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
             clear(&s)
         );
         eprintln!("{told}");
-        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 0.15) {
+        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && -out(value) < 2.2 * touch(&s)) {
             wrong.push(told);
         }
     }
@@ -961,8 +1167,7 @@ fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
         let g = super::ContactGeometry::new(&s).unwrap();
         // The gap of the one pair, and whether it keeps a stand-off.
         let gap_of = |at: &super::FlatsAt<'_, '_>, levels_kept: bool| {
-            let mut placed = vec![None; g.bodies.len()];
-            g.gap(&at.pairs[0], at.flats[0].as_ref(), at.frames, levels_kept, &mut placed, &mut super::Spent::default()).unwrap()
+            g.gap(&at.pairs[0], at.flats[0].as_ref(), at.frames, levels_kept, &mut super::Spent::default()).unwrap()
         };
         run(&mut s, "contact.enable_sets", json!({"enabled": false}));
         let mut frames_at = |value: &Value| {
@@ -1538,6 +1743,154 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
             assert_eq!(old, 2, "{what}");
         }
     }
+}
+
+/// A comb of three posts, two bodies apiece, and a rake whose three teeth a slider takes along x past
+/// and through them, two more teeth beside it, a plate under all: several pairs to measure at every
+/// position, some of the same two members, some of them hits.
+fn comb() -> (Session, ContactGeometry) {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, -10.0], [200.0, 100.0, 0.0], "new")]);
+    let post = |k: f64, z: f64| block([20.0 + 60.0 * k, 40.0, z], [30.0 + 60.0 * k, 50.0, z + 10.0], "new");
+    part(&mut s, "Comb", &[post(0.0, -1.0), post(1.0, -1.0), post(2.0, -1.0), post(0.0, 12.0), post(1.0, 12.0), post(2.0, 12.0)]);
+    for name in ["Base", "Comb"] {
+        let o = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    }
+    // The teeth reach round the posts' boxes: an L whose box holds the post it passes.
+    let tooth = |k: f64| {
+        [
+            block([22.0 + 55.0 * k, 30.0, 2.0], [26.0 + 55.0 * k, 52.0, 6.0], "new"),
+            block([22.0 + 55.0 * k, 30.0, 6.0], [26.0 + 55.0 * k, 34.0, 20.0], "join"),
+        ]
+    };
+    part(&mut s, "Rake", &[tooth(0.0), tooth(1.0), tooth(2.0)].concat());
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Rake", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Comb", "Rake"]}));
+    let g = ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    (s, g)
+}
+
+/// Pairs measured on several threads give what measuring them one after another gives, to the bit: the
+/// hits and their depths, the work counted, and the budget running out at the same pair.
+#[test]
+fn pairs_measured_at_once_answer_as_one_by_one() {
+    let (mut s, g) = comb();
+    let one_by_one = |s: &Session, work: &mut usize, budget: usize, all: bool| {
+        super::ONE_BY_ONE.with(|c| c.set(true));
+        let answer = hit_bits(uncached(&g, |fresh| fresh.hits(s, work, budget, all)));
+        super::ONE_BY_ONE.with(|c| c.set(false));
+        answer
+    };
+    let ahead = || super::AHEAD.with(Cell::get);
+    let mut rng = Lcg(45_037);
+    let (mut errors, mut hits_found) = (0, 0);
+    for step in 0..60 {
+        drive(&mut s, json!((rng.draw() % 400) as f64 / 10.0 - 20.0));
+        // What the whole check takes, so that some budgets run out at each of its pairs.
+        let mut whole = 0;
+        one_by_one(&s, &mut whole, usize::MAX, true).unwrap();
+        let budget = if rng.draw().is_multiple_of(3) { usize::MAX } else { (rng.draw() as usize) % (whole + whole / 4 + 1) };
+        let all = !rng.draw().is_multiple_of(4);
+        let (mut new_work, mut old_work) = (0, 0);
+        let before = ahead();
+        let new = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut new_work, budget, all)));
+        assert!(all || ahead() == before, "the first hit alone is asked for: nothing is measured ahead");
+        let old = one_by_one(&s, &mut old_work, budget, all);
+        same(&new, &old, &format!("step {step}, budget {budget} of {whole}, all {all}"));
+        assert_eq!(new_work, old_work, "work at step {step}");
+        errors += usize::from(new.is_err());
+        hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
+        // The geometry that keeps what it measured answers the same.
+        let (mut kept_work, mut old_work) = (0, 0);
+        let kept = hit_bits(g.hits(&s, &mut kept_work, usize::MAX, true));
+        same(&kept, &one_by_one(&s, &mut old_work, usize::MAX, true), &format!("kept, step {step}"));
+        assert_eq!(kept_work, old_work, "kept work at step {step}");
+    }
+    assert!(errors > 5 && hits_found > 5, "{errors} errors, {hits_found} hits");
+    assert!(ahead() > 60, "{} measured ahead", ahead());
+}
+
+/// Two holed covers side by side and a paddle of two blocks on a hinge, one under each: two pairs that a
+/// short depth search leaves open at the same position.
+fn two_holed_covers() -> (Session, ContactGeometry) {
+    let mut s = Session::default();
+    let hole =
+        |x: f64, y: f64, z: f64| ("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 1, 0], "radius": 1.5, "height": 5, "operation": "cut"}));
+    for (name, z) in [("Left", 0.0), ("Right", 40.0)] {
+        part(&mut s, name, &[block([5.0, 0.0, z], [65.0, 3.0, z + 30.0], "new"), hole(33.0, -1.0, z + 8.0), hole(33.0, -1.0, z + 22.0)]);
+    }
+    let blade = |z: f64| [block([-3.0, -3.0, z], [65.0, 0.0, z + 30.0], "new"), hole(33.4, -4.0, z + 8.0), hole(33.4, -4.0, z + 22.0)];
+    part(&mut s, "Paddle", &[blade(0.0), blade(40.0)].concat());
+    let at = json!({"occurrence": 0, "point": [0, -1.5, 0], "z": [0, 0, -1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Paddle", "at": at, "name": "Joint"}));
+    let members = ["Left", "Right", "Paddle"].map(|name| occurrence(&s, name)).to_vec();
+    let g = ContactGeometry::of_sets(&s, &[members]).unwrap();
+    (s, g)
+}
+
+/// Pairs a short search leaves open are searched, intersected and, where they share volume, searched in
+/// full on several threads as they are one after another: the same hits and work, no search or
+/// intersection more, and the budget running out at the same pair.
+#[test]
+fn pairs_left_open_at_once_answer_as_one_by_one() {
+    use crate::cmd::motion::contact_sweep::counts;
+
+    let (mut s, g) = two_holed_covers();
+    let asked = |s: &Session, budget: usize, one_by_one: bool| {
+        super::ONE_BY_ONE.with(|c| c.set(one_by_one));
+        counts::take_depth_work();
+        counts::take_intersected();
+        let mut work = 0;
+        let hits = hit_bits(uncached(&g, |fresh| fresh.hits(s, &mut work, budget, true)));
+        super::ONE_BY_ONE.with(|c| c.set(false));
+        (hits, work, (counts::take_depth_work(), counts::take_intersected()))
+    };
+    let (mut errors, mut found, mut clear) = (0, 0, 0);
+    for degrees in [-0.5, -0.3, 0.0, 0.5, 1.0, 3.0, 8.0] {
+        drive(&mut s, json!(degrees));
+        let old = asked(&s, usize::MAX, true);
+        let before = super::AHEAD.with(Cell::get);
+        let new = asked(&s, usize::MAX, false);
+        same(&new.0, &old.0, &format!("{degrees}"));
+        assert_eq!((new.1, new.2), (old.1, old.2), "work, and what was searched and intersected, at {degrees}");
+        let hits = new.0.as_ref().map_or(0, |(hits, _)| hits.len());
+        if new.2.1 == 2 {
+            assert_eq!(super::AHEAD.with(Cell::get), before + 2, "both measured ahead at {degrees}");
+            (found, clear) = (found + hits, clear + usize::from(hits == 0));
+        }
+        for part in 0..=8 {
+            let budget = old.1 * part / 8;
+            let (old, new) = (asked(&s, budget, true), asked(&s, budget, false));
+            same(&new.0, &old.0, &format!("{degrees}, budget {budget}"));
+            assert_eq!(new.1, old.1, "work at {degrees}, budget {budget}");
+            errors += usize::from(new.0.is_err());
+        }
+    }
+    assert!(found > 1 && clear > 1 && errors > 5, "{found} hits, {clear} clear, {errors} errors");
+}
+
+/// The pairs of a position really are measured at the same time, where there is more than one core: the
+/// first waits until another is under way.
+#[test]
+fn pairs_are_measured_at_the_same_time() {
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return;
+    }
+    let (mut s, g) = comb();
+    let mut met = 0;
+    for value in [-15, -5, 0, 5, 15] {
+        drive(&mut s, json!(value));
+        let meeting = std::sync::Arc::new(super::Meeting::default());
+        super::MEETING.with(|m| m.replace(Some(meeting.clone())));
+        uncached(&g, |fresh| fresh.hits(&s, &mut 0, usize::MAX, true)).unwrap();
+        super::MEETING.with(|m| m.replace(None));
+        assert!(!meeting.alone.load(std::sync::atomic::Ordering::Relaxed), "one at a time at {value}");
+        met += usize::from(*meeting.came.lock().unwrap() > 1);
+    }
+    assert!(met > 0, "no position had two pairs to measure");
 }
 
 /// A budget that runs out at a pair held still runs out there as before, though the pair is not
@@ -2739,8 +3092,8 @@ fn a_block_running_flush_along_a_track_stops_at_its_step_not_where_it_first_touc
 /// wall on the plate whose face is at y = 25. A grounded cube 1000 out in a contact set with it makes the
 /// even spacing a seventh of a degree. The block and the plate, at rest on each other as on a contact a drag
 /// holds, could pass into each other anywhere along the way, so the drive checks every even position while
-/// the block moves along the plate: it runs on to within one spacing (and its mesh's allowance) short of the
-/// wall, as checking every even position does, not where it started.
+/// the block moves along the plate: it runs on to the wall, as checking every even position does, and does
+/// not stay where it started.
 #[test]
 fn a_block_resting_flush_on_a_plate_runs_along_it_to_a_wall() {
     let mut s = Session::default();
@@ -2801,9 +3154,8 @@ fn a_block_resting_on_a_plate_closes_in_on_a_wall_it_meets_within_the_first_even
     assert_eq!(even, 2);
     assert!(stopped_by(&r["stopped_by_contact"], "Wall", "Block"), "{r}");
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
-    // Short of it by up to the tolerance of the contact meshes, a thousandth of the block's size (0.017),
-    // not by the even spacing (1.3).
-    assert!((1.0 - 0.02..=1.0 + 1e-9).contains(&value), "stopped at {value}, the wall is 1 ahead");
+    // Next to it, not short by the even spacing (1.3).
+    assert!((1.0 - 2.1 * touch(&s)..=1.0 + 1e-9).contains(&value), "stopped at {value}, the wall is 1 ahead");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -2830,11 +3182,11 @@ fn a_corner_clipped_for_longer_than_the_even_spacing_stops_the_drive() {
     let (_, even, r) = checks_of(&mut s, "Joint", 2.0 * 2_f64.sqrt());
     assert_eq!(even, 2);
     assert!(r["stopped_by_contact"].is_object(), "{r}");
-    // The corner meets the face at x = 10 a fifth of the way; closing in stops short of it by up to the
-    // tolerance of the contact meshes, a thousandth of the cubes' size (0.017 mm, 0.024 along the slider).
+    // The corner meets the face at x = 10 a fifth of the way; closing in stops next to it,
+    // the stand-off of flat parts away: at most two touch bands along x, which the slider runs at 45 degrees to.
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
-    let touch = 0.4 * 2_f64.sqrt();
-    assert!((touch - 0.03..=touch + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {touch}");
+    let (meets, stand_off) = (0.4 * 2_f64.sqrt(), 2.2 * touch(&s) * 2_f64.sqrt());
+    assert!((meets - stand_off..=meets + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {meets}");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -2855,9 +3207,9 @@ fn a_corner_clipped_by_a_slow_follower_for_many_even_spacings_stops_the_drive() 
     let (_, even, r) = checks_of(&mut s, "Input Joint", 5.0);
     assert!(even > 30, "{even}");
     assert!(r["stopped_by_contact"].is_object(), "{r}");
-    // A fifth of the way, 1 degree, less the tolerance of the contact meshes (0.024 mm along the slider).
+    // A fifth of the way, 1 degree, which closing in stops next to.
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Input Joint").unwrap().values[0].to_degrees();
-    assert!((1.0 - 0.05..=1.0 + 1e-6).contains(&value), "stopped at {value} degrees, the cubes touch at 1");
+    assert!((1.0 - 1e-4..=1.0 + 1e-6).contains(&value), "stopped at {value} degrees, the cubes touch at 1");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -3157,7 +3509,7 @@ fn slanted_bar(name: &str, front: f64, y: f64) -> Vec<(&'static str, Value)> {
 }
 
 /// The slanted bar slid at a wall, its face at x = 10: the bar cannot be read on its faces, so the pair
-/// is decided on the solids as before: measured on their meshes, it stops short of 5 by up to their chords.
+/// is decided on the solids, and its gap is measured between them: it stops next to 5, never past it.
 #[test]
 fn a_part_the_faces_cannot_read_stops_on_the_solids() {
     let mut s = Session::default();
@@ -3172,16 +3524,135 @@ fn a_part_the_faces_cannot_read_stops_on_the_solids() {
     run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 0}));
     run(&mut s, "contact.enable_sets", json!({"enabled": true}));
     let (value, stopped) = drive(&mut s, json!(-30));
-    assert!(stopped && (-5.0..-4.95).contains(&value), "{value}");
+    assert!(stopped && (-5.0..-5.0 + 2.1 * touch(&s)).contains(&value), "{value}");
+}
+
+/// Parts the faces are not read of, each driven into a stop its dimensions give: the slanted bar 5 from
+/// the wall's face at x = 10, and ten times as large; the bar 5 from a ball that reaches x = 10 on the
+/// bar's axis; a nose turned from a spline, its tip at x = 15; and an ellipsoid of half axes 6, 14 and 5
+/// that turns about z toward a wall at x = -10. That one reaches sqrt(36 cos^2 t + 196 sin^2 t) along x,
+/// which is 10 where sin^2 t = (100 - 36) / (196 - 36). Each stops next to its contact (#46428 measured
+/// 0.02 to 0.16 short of it), never past it, and a second drive stays.
+#[test]
+fn parts_the_faces_cannot_read_stop_next_to_their_contact() {
+    let wall =
+        |x: f64, k: f64| vec![("solid.box", json!({"length": 10.0 * k, "width": 50.0 * k, "height": 50.0 * k, "corner": [x, -25.0 * k, -25.0 * k]}))];
+    let larger = json!({"bodies": ["Bar bar"], "factors": [10, 10, 10], "about": {"point": [0, 0, 0]}});
+    let mut large_bar = slanted_bar("Bar", 15.0, 0.0);
+    large_bar.push(("solid.scale", larger));
+    let nose = vec![
+        ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+        ("sketch.line", json!({"points": [[15, 0], [25, 0], [25, 5]]})),
+        ("sketch.spline.fit_point", json!({"points": [[25, 5], [18, 3.5], [15, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}})),
+    ];
+    let ellipsoid = vec![
+        ("solid.sphere", json!({"radius": 1, "center": [0, 0, 0], "body_name": "Ellipsoid"})),
+        ("solid.scale", json!({"bodies": ["Ellipsoid"], "factors": [6, 14, 5], "about": {"point": [0, 0, 0]}})),
+    ];
+    let ball = vec![("solid.sphere", json!({"radius": 10, "center": [0, 0, 0]}))];
+    let turn = ((100.0 - 36.0) / (196.0 - 36.0_f64)).sqrt().det_asin();
+    let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for (name, fixed, moving, kind, axis, to, want) in [
+        ("slanted bar", wall(0.0, 1.0), slanted_bar("Bar", 15.0, 0.0), "slider", x, json!(-30), -5.0),
+        ("large slanted bar", wall(0.0, 10.0), large_bar, "slider", x, json!(-300), -50.0),
+        ("slanted bar at a ball", ball, slanted_bar("Bar", 15.0, 0.0), "slider", x, json!(-30), -5.0),
+        ("turned spline", wall(0.0, 1.0), nose, "slider", x, json!(-30), -5.0),
+        ("turning ellipsoid", wall(-20.0, 1.0), ellipsoid, "revolute", z, json!("86 deg"), turn),
+    ] {
+        let mut s = Session::default();
+        part(&mut s, "Fixed", &fixed);
+        part(&mut s, "Moving", &moving);
+        jointed(&mut s, kind, axis, "Fixed", "Moving");
+        let g = ContactGeometry::new(&s).unwrap();
+        assert!(g.flat_pair((0, 1), &g.frames(&s).unwrap()).is_none() && g.curved_pair((0, 1)).is_none(), "{name}: left to the solids");
+        let (value, stopped) = drive(&mut s, to.clone());
+        let short = (want - value) * want.signum();
+        assert!(stopped && short >= 0.0 && short < 2.1 * touch(&s), "{name}: {value} for {want}");
+        assert_eq!(drive(&mut s, to), (value, true), "{name}: a second drive stays");
+    }
+}
+
+/// An ellipsoid of half axes 13, 10 and 8 let down 6 into a pocket of half axes 14, 11 and 9, which it
+/// meets at its lowest point first: it curves more there than the pocket does. The two run side by side
+/// all the way, where a gap takes the most steps, and the drive still stops within 0.01 of the contact
+/// (0.116 short of it when the gap was measured on triangles), never past it.
+#[test]
+fn a_part_that_runs_beside_a_curved_face_stops_close_to_its_contact() {
+    let mut s = Session::default();
+    let scaled = |name: &str, half: [f64; 3], at: [f64; 3]| {
+        [
+            ("solid.sphere", json!({"radius": 1, "center": at, "operation": "new", "body_name": name})),
+            ("solid.scale", json!({"bodies": [name], "factors": half, "about": {"point": at}})),
+        ]
+    };
+    let mut pocket = scaled("Hollow", [14.0, 11.0, 9.0], [0.0; 3]).to_vec();
+    let block = json!({"length": 40, "width": 40, "height": 15, "corner": [-20, -20, -15], "operation": "new", "body_name": "Block"});
+    pocket.push(("solid.box", block));
+    pocket.push(("solid.combine", json!({"target": "Block", "tools": ["Hollow"], "operation": "cut"})));
+    part(&mut s, "Pocket", &pocket);
+    part(&mut s, "Ellipsoid", &scaled("Ellipsoid", [13.0, 10.0, 8.0], [0.0, 0.0, 5.0]));
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Pocket", "Ellipsoid");
+    let (value, stopped) = drive(&mut s, json!(-8));
+    assert!(stopped && (-6.0..-5.99).contains(&value), "{value}");
+}
+
+/// The gap closing in goes by between solids, of the slanted bar (its near end flat) and of an ellipsoid at
+/// a wall, each standing `gap` off it: never more than that and at least half of it, however near the two
+/// are and whether or not the pair was measured before, also nearer. Further apart than the largest body is
+/// large it is that size, and where they touch or are nearer than gaps are measured to there is none.
+#[test]
+fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
+    let ellipsoid = vec![
+        ("solid.sphere", json!({"radius": 1, "center": [21, 0, 0], "body_name": "Ellipsoid"})),
+        ("solid.scale", json!({"bodies": ["Ellipsoid"], "factors": [6, 9, 4], "about": {"point": [21, 0, 0]}})),
+    ];
+    let gap_of = |g: &ContactGeometry, s: &Session, spent: &mut super::Spent| g.solid_gap((0, 1), &g.frames(s).unwrap(), false, spent).unwrap();
+    for (name, moving) in [("bar", slanted_bar("Bar", 15.0, 0.0)), ("ellipsoid", ellipsoid)] {
+        let mut s = Session::default();
+        part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
+        part(&mut s, "Moving", &moving);
+        jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Moving");
+        let g = ContactGeometry::new(&s).unwrap();
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let mut kept = super::Spent::default();
+        for gap in [40.0, 5.0, 2.0, 0.5, 1e-2, 1e-4, 3.0] {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": gap - 5.0}));
+            for spent in [&mut kept, &mut super::Spent::default()] {
+                let found = gap_of(&g, &s, spent);
+                assert!((0.499 * gap..=gap + 1e-9).contains(&found), "{name}: {found} for {gap}");
+            }
+        }
+        for (value, want) in [(1000.0, g.scale()), (1e-6 - 5.0, 0.0), (-5.0, 0.0), (1000.0, g.scale())] {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
+            assert_eq!(gap_of(&g, &s, &mut kept), want, "{name} at {value}");
+        }
+    }
+}
+
+/// The slanted bar and the wall with a third part of their contact set 20 m long: the touch band is a
+/// thousandth of a millimetre at most however large a body is, and the bar stops within that of the wall.
+#[test]
+fn a_very_large_part_does_not_keep_two_small_ones_apart() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
+    part(&mut s, "Beam", &[("solid.box", json!({"length": 20000, "width": 100, "height": 100, "corner": [0, 1000, 0]}))]);
+    part(&mut s, "Bar", &slanted_bar("Bar", 15.0, 0.0));
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Bar");
+    run(&mut s, "contact.create", json!({"occurrences": ["Beam", "Bar"]}));
+    assert_eq!(touch(&s), 1e-3);
+    let (value, stopped) = drive(&mut s, json!(-30));
+    assert!(stopped && (-5.0..-5.0 + 2e-4).contains(&value), "{value}");
 }
 
 /// A carriage of a box (flat), a ball (curved) and the slanted bar (solids) slides at a wall whose face is
 /// at x = 10, each in a lane of its own, in one drive: each pair is decided its own way, and whichever is
 /// in front stops it, after its near side's distance from the wall: never past, short by the stand-off at
-/// most, or by up to its chords for the bar, measured on its meshes.
+/// most.
 #[test]
 fn a_flat_a_curved_and_a_solid_pair_stop_one_drive_whichever_is_first() {
-    for (box_at, ball_at, bar_at, room) in [(17.0, 15.0, 16.0, 0.0), (13.0, 15.0, 16.0, 0.0), (17.0, 15.0, 14.0, 0.05)] {
+    for (box_at, ball_at, bar_at) in [(17.0, 15.0, 16.0), (13.0, 15.0, 16.0), (17.0, 15.0, 14.0)] {
         let want = 10.0 - f64::min(box_at, f64::min(ball_at, bar_at));
         let mut s = Session::default();
         part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 60, "height": 20, "corner": [0, -10, -10]}))]);
@@ -3201,7 +3672,7 @@ fn a_flat_a_curved_and_a_solid_pair_stop_one_drive_whichever_is_first() {
         run(&mut s, "contact.enable_sets", json!({"enabled": true}));
         let band = touch(&s);
         let (value, stopped) = drive(&mut s, json!(-30));
-        assert!(stopped && value >= want && value < want + 2.1 * band + room, "{box_at} {ball_at} {bar_at}: {value} for {want}");
+        assert!(stopped && value >= want && value < want + 2.1 * band, "{box_at} {ball_at} {bar_at}: {value} for {want}");
     }
 }
 
@@ -3319,8 +3790,7 @@ fn closing_in_counts_its_checks_on_curved_faces() {
     assert_eq!((hits.len(), spent.curved), (1, 1));
     assert!(!g.at_rest(&clear, &past, &hits, &mut spent).unwrap());
     assert_eq!(spent.curved, 2);
-    let mut placed = vec![None; g.bodies.len()];
-    let mut gap = |spent: &mut super::Spent| g.gap(&hits[0], None, &clear, false, &mut placed, spent).unwrap();
+    let gap = |spent: &mut super::Spent| g.gap(&hits[0], None, &clear, false, spent).unwrap();
     let (on_faces, stands_off) = gap(&mut spent);
     assert!(stands_off && (on_faces - 1.0).abs() < 1e-8 && spent.curved == 3, "{on_faces}");
     spent.curved = super::MAX_CURVED;

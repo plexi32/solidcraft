@@ -81,7 +81,7 @@ pub(crate) fn choose_listed(h: &mut Harness, row: &str, choice: &str) {
     panic!("{target} could not be brought into the {row} list's view (the list's visible part and the option's middle at each turn: {seen:?})");
 }
 
-fn type_in(h: &mut Harness, row: &str, text: &str) {
+pub(crate) fn type_in(h: &mut Harness, row: &str, text: &str) {
     click(h, &[&format!("dialog:{row}")]);
     h.step(&json!({"key":"A","cmd":true})).unwrap();
     h.step(&json!({"text":text})).unwrap();
@@ -2368,4 +2368,20 @@ fn a_thread_with_no_start_yet_has_no_length_arrow() {
     let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert!((at - Vec3::new(4.0, 0.0, 5.0)).len() < 1e-6 && dir.is_none(), "{at:?} {dir:?}");
     assert!(h.app.dialog.as_mut().unwrap().primary().is_some());
+}
+
+/// A bare offset in an inch design is in inches where the Length handle starts, as at OK.
+#[test]
+fn a_bare_inch_offset_starts_the_thread_where_a_written_one_does() {
+    let mut h = shaft();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+    let from = |offset: &str| {
+        let mut d = h.app.dialog.clone().unwrap();
+        let Kind::Thread { options, .. } = &mut d.kind else { panic!("Thread") };
+        options.offset = offset.into();
+        start(&h.app, &d).expect("a start")
+    };
+    let (bare, written, mm) = (from("0.1"), from("0.1 in"), from("0.1 mm"));
+    assert!(bare.0.dist(written.0) < 1e-6, "{bare:?} vs {written:?}");
+    assert!(bare.0.dist(mm.0) > 1.0, "{bare:?} vs {mm:?}");
 }
