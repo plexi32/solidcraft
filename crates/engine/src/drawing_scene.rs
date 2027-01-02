@@ -609,18 +609,19 @@ impl SheetScene {
             return None;
         }
         let frame = source.frame?;
-        let toward_eye = frame.basis().normal();
-        let at = frame.basis().to_world(frame.paper_map().unapply(point));
+        let plane = frame.basis();
+        let toward_eye = plane.normal();
+        let at = plane.to_world(frame.paper_map().unapply(point));
         let mut nearest: Option<(f64, &Shown)> = None;
         for shown in &source.owners.bodies {
             let body = &source.state.bodies.get(shown.index)?.body;
             let bounds = body.exact_bounds().ok()?;
-            let origin = at + toward_eye * ((bounds.center() - at).dot(toward_eye) + bounds.size().len() + 1.0);
+            let origin = at + toward_eye * (plane.height(bounds.center()) + bounds.size().len() + 1.0);
             if !body.ray_meets_exact_bounds(origin, -toward_eye) {
                 continue;
             }
             if let Some(hit) = body.fire_ray(origin, -toward_eye).ok()? {
-                let depth = hit.point.dot(toward_eye);
+                let depth = plane.height(hit.point);
                 if nearest.is_none_or(|(front, _)| depth > front) {
                     nearest = Some((depth, shown));
                 }
